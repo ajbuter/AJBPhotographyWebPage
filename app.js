@@ -722,6 +722,45 @@ async function createAlbum() {
  *
  * If the album has no cover yet, the first new photo is set as cover.
  */
+// async function addPhotosToAlbum() {
+//   const albumId = document.getElementById('photoAlbumSelect').value;
+//   if (!albumId) { showToast('Select an album first.'); return; }
+
+//   const album = db.albums.find(a => a.id === albumId);
+//   if (!album) return;
+
+//   const newPhotos = [];
+
+//   if (currentPhotoTab === 'upload') {
+//     // Filter out nulled-out removed photos
+//     pendingPhotoDataUrls
+//       .filter(Boolean)
+//       .forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
+
+//   } else if (currentPhotoTab === 'url') {
+//     // Parse one URL per line from the textarea
+//     const urls = document.getElementById('photoUrls').value
+//       .trim().split('\n').map(u => u.trim()).filter(Boolean);
+//     urls.forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
+//     document.getElementById('photoUrls').value = '';
+//   }
+
+//   if (newPhotos.length === 0) { showToast('No photos to add.'); return; }
+
+//   if (!album.photos) album.photos = [];
+//   album.photos.push(...newPhotos);
+
+//   // Auto-set cover if none exists
+//   if (!album.cover && newPhotos[0]) album.cover = newPhotos[0].url;
+
+//   await saveDb(); // Persist to server before closing panel
+//   closeAdmin();
+//   showToast(`Added ${newPhotos.length} photo${newPhotos.length !== 1 ? 's' : ''} to "${album.name}"!`);
+
+//   // Re-render if the updated album or its category grid is currently visible
+//   if (currentAlbumId === albumId) renderAlbumPage();
+//   if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
+// }
 async function addPhotosToAlbum() {
   const albumId = document.getElementById('photoAlbumSelect').value;
   if (!albumId) { showToast('Select an album first.'); return; }
@@ -729,35 +768,38 @@ async function addPhotosToAlbum() {
   const album = db.albums.find(a => a.id === albumId);
   if (!album) return;
 
-  const newPhotos = [];
-
+  let urls = [];
   if (currentPhotoTab === 'upload') {
-    // Filter out nulled-out removed photos
-    pendingPhotoDataUrls
-      .filter(Boolean)
-      .forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
-
+    urls = pendingPhotoDataUrls.filter(Boolean);
   } else if (currentPhotoTab === 'url') {
-    // Parse one URL per line from the textarea
-    const urls = document.getElementById('photoUrls').value
+    urls = document.getElementById('photoUrls').value
       .trim().split('\n').map(u => u.trim()).filter(Boolean);
-    urls.forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
     document.getElementById('photoUrls').value = '';
   }
 
-  if (newPhotos.length === 0) { showToast('No photos to add.'); return; }
+  if (urls.length === 0) { showToast('No photos to add.'); return; }
 
-  if (!album.photos) album.photos = [];
-  album.photos.push(...newPhotos);
+  const records = urls.map(url => ({
+    album_id: albumId,
+    album_title: album.name,
+    location: album.location ?? null,
+    category_id: album.category,
+    file_name: (url.split('/').pop() || 'photo.jpg').split('?')[0],
+    file_path: url
+  }));
 
-  // Auto-set cover if none exists
-  if (!album.cover && newPhotos[0]) album.cover = newPhotos[0].url;
+  const res = await fetch('/api/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ records })
+  });
+  const data = await res.json();
+  if (!res.ok) { showToast(data.error || 'Failed to add photos.'); return; }
 
-  await saveDb(); // Persist to server before closing panel
+  await loadDb();
   closeAdmin();
-  showToast(`Added ${newPhotos.length} photo${newPhotos.length !== 1 ? 's' : ''} to "${album.name}"!`);
+  showToast(`Added ${urls.length} photo${urls.length !== 1 ? 's' : ''} to "${album.name}"!`);
 
-  // Re-render if the updated album or its category grid is currently visible
   if (currentAlbumId === albumId) renderAlbumPage();
   if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
 }
