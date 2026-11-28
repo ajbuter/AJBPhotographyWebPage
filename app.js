@@ -628,47 +628,6 @@ function populateAlbumSelect() {
  * Validates that a name is provided before proceeding.
  */
 
-// // OLD CREATE ALBUM
-// async function createAlbum() {
-//   const name = document.getElementById('albumName').value.trim();
-//   if (!name) { showToast('Please enter an album name.'); return; }
-
-//   const category = document.getElementById('albumCategory').value;
-//   const sport    = category === 'sports' ? document.getElementById('albumSport').value : null;
-//   const date     = document.getElementById('albumDate').value;
-//   const tagsRaw  = document.getElementById('albumTags').value;
-//   const tags     = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
-
-//   // Prepend sport to tags if not already present
-//   if (sport && !tags.includes(sport)) tags.unshift(sport);
-
-//   const album = {
-//     id:        'album_' + Date.now(),
-//     name,
-//     category,
-//     sport,
-//     date,
-//     tags,
-//     cover:     pendingCoverDataUrl || null,
-//     photos:    [],
-//     createdAt: new Date().toISOString()
-//   };
-
-//   db.albums.push(album);
-//   await saveDb(); // Persist to server before closing panel
-//   closeAdmin();
-//   showToast(`Album "${name}" created!`);
-
-//   // Reset form fields
-//   document.getElementById('albumName').value = '';
-//   document.getElementById('albumDate').value = '';
-//   document.getElementById('albumTags').value = '';
-
-//   showCategory(category);
-// }
-
-
-// // NEW CREATE ALBUM
 async function createAlbum() {
   const name = document.getElementById('albumName').value.trim();
   if (!name) { showToast('Please enter an album name.'); return; }
@@ -722,45 +681,7 @@ async function createAlbum() {
  *
  * If the album has no cover yet, the first new photo is set as cover.
  */
-// async function addPhotosToAlbum() {
-//   const albumId = document.getElementById('photoAlbumSelect').value;
-//   if (!albumId) { showToast('Select an album first.'); return; }
 
-//   const album = db.albums.find(a => a.id === albumId);
-//   if (!album) return;
-
-//   const newPhotos = [];
-
-//   if (currentPhotoTab === 'upload') {
-//     // Filter out nulled-out removed photos
-//     pendingPhotoDataUrls
-//       .filter(Boolean)
-//       .forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
-
-//   } else if (currentPhotoTab === 'url') {
-//     // Parse one URL per line from the textarea
-//     const urls = document.getElementById('photoUrls').value
-//       .trim().split('\n').map(u => u.trim()).filter(Boolean);
-//     urls.forEach(url => newPhotos.push({ url, id: 'p_' + Date.now() + Math.random() }));
-//     document.getElementById('photoUrls').value = '';
-//   }
-
-//   if (newPhotos.length === 0) { showToast('No photos to add.'); return; }
-
-//   if (!album.photos) album.photos = [];
-//   album.photos.push(...newPhotos);
-
-//   // Auto-set cover if none exists
-//   if (!album.cover && newPhotos[0]) album.cover = newPhotos[0].url;
-
-//   await saveDb(); // Persist to server before closing panel
-//   closeAdmin();
-//   showToast(`Added ${newPhotos.length} photo${newPhotos.length !== 1 ? 's' : ''} to "${album.name}"!`);
-
-//   // Re-render if the updated album or its category grid is currently visible
-//   if (currentAlbumId === albumId) renderAlbumPage();
-//   if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
-// }
 async function addPhotosToAlbum() {
   const albumId = document.getElementById('photoAlbumSelect').value;
   if (!albumId) { showToast('Select an album first.'); return; }
@@ -899,14 +820,20 @@ function setEditCover(albumId, url) {
 }
 
 /** Removes a single photo from an album in the edit panel (in-memory; save to persist). */
-function removePhotoFromAlbum(albumId, photoId) {
-  const album = db.albums.find(a => a.id === albumId);
-  if (!album) return;
-  album.photos = (album.photos || []).filter(p => p.id !== photoId);
+async function removePhotoFromAlbum(albumId, photoId) {
+  const res = await fetch('/api/delete', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entity: 'image', id: photoId })
+  });
+  if (!res.ok) { showToast('Failed to delete photo.'); return; }
+
+  await loadDb();
   const el = document.getElementById(`edit-photo-${photoId}`);
   if (el) el.remove();
-  document.getElementById('editPhotoCount').textContent = `(${album.photos.length})`;
-  showToast('Photo removed — save to confirm.');
+  const album = db.albums.find(a => a.id === albumId);
+  document.getElementById('editPhotoCount').textContent = `(${(album?.photos || []).length})`;
+  showToast('Photo deleted.');
 }
 
 /** Handles uploading a new cover image while editing an album. */
@@ -936,19 +863,22 @@ async function handleEditMorePhotos(e) {
   for (const file of files) {
     const formData = new FormData();
     formData.append('photos', file);
+    formData.append('album_id', album.id);
     const res  = await fetch('/api/upload', { method: 'POST', body: formData });
     const data = await res.json();
-    data.urls.forEach(url => {
-      album.photos.push({ url, id: 'p_' + Date.now() + Math.random() });
-      if (!album.cover) album.cover = url;
+    if (!res.ok) { showToast(data.error || 'Upload failed.'); continue; }
+
+    (data.urls || []).forEach(url => {
       const item = document.createElement('div');
       item.className = 'upload-preview-item';
       item.innerHTML = `<img src="${url}" alt="">`;
       preview.appendChild(item);
     });
   }
-  document.getElementById('editPhotoCount').textContent = `(${album.photos.length})`;
-  showToast('Photos staged — save to confirm.');
+  await loadDb();
+  const updated = db.albums.find(a => a.id === album.id);
+  document.getElementById('editPhotoCount').textContent = `(${(updated?.photos || []).length})`;
+  showToast('Photos uploaded!');
 }
 
 /** Saves all edits from the Edit Album tab back to the database. */
@@ -957,22 +887,30 @@ async function saveAlbumEdits() {
   const album = db.albums.find(a => a.id === sel?.value);
   if (!album) { showToast('No album selected.'); return; }
 
+  const title    = document.getElementById('editAlbumName').value.trim() || album.name;
   const category = document.getElementById('editAlbumCategory').value;
-  album.name     = document.getElementById('editAlbumName').value.trim() || album.name;
-  album.category = category;
-  album.sport    = category === 'sports' ? document.getElementById('editAlbumSport').value : null;
-  album.date     = document.getElementById('editAlbumDate').value;
-  const tagsRaw  = document.getElementById('editAlbumTags').value;
-  album.tags     = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
+  const date     = document.getElementById('editAlbumDate').value || null;
 
-  await saveDb();
+  const res = await fetch('/api/edit', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      entity: 'album',
+      id: album.id,
+      fields: { title, category_id: category, event_date: date }
+    })
+  });
+  if (!res.ok) { showToast('Failed to save changes.'); return; }
+
+  await loadDb();
   closeAdmin();
-  showToast(`Album "${album.name}" saved!`);
+  showToast(`Album "${title}" saved!`);
 
   if (currentAlbumId === album.id) renderAlbumPage();
   if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
   if (document.getElementById('homePage').classList.contains('active'))    { updateStats(); updateCounts(); }
 }
+
 
 /** Deletes the currently selected album from the database after confirmation. */
 async function deleteAlbum() {
@@ -980,8 +918,15 @@ async function deleteAlbum() {
   const album = db.albums.find(a => a.id === sel?.value);
   if (!album) return;
   if (!confirm(`Delete album "${album.name}"? This cannot be undone.`)) return;
-  db.albums = db.albums.filter(a => a.id !== album.id);
-  await saveDb();
+
+  const res = await fetch('/api/delete', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entity: 'album', id: album.id })
+  });
+  if (!res.ok) { showToast('Failed to delete album.'); return; }
+
+  await loadDb();
   closeAdmin();
   showToast(`Album "${album.name}" deleted.`);
   showHome();
