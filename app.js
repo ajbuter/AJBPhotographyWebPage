@@ -627,6 +627,48 @@ function populateAlbumSelect() {
  *
  * Validates that a name is provided before proceeding.
  */
+
+// // OLD CREATE ALBUM
+// async function createAlbum() {
+//   const name = document.getElementById('albumName').value.trim();
+//   if (!name) { showToast('Please enter an album name.'); return; }
+
+//   const category = document.getElementById('albumCategory').value;
+//   const sport    = category === 'sports' ? document.getElementById('albumSport').value : null;
+//   const date     = document.getElementById('albumDate').value;
+//   const tagsRaw  = document.getElementById('albumTags').value;
+//   const tags     = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
+
+//   // Prepend sport to tags if not already present
+//   if (sport && !tags.includes(sport)) tags.unshift(sport);
+
+//   const album = {
+//     id:        'album_' + Date.now(),
+//     name,
+//     category,
+//     sport,
+//     date,
+//     tags,
+//     cover:     pendingCoverDataUrl || null,
+//     photos:    [],
+//     createdAt: new Date().toISOString()
+//   };
+
+//   db.albums.push(album);
+//   await saveDb(); // Persist to server before closing panel
+//   closeAdmin();
+//   showToast(`Album "${name}" created!`);
+
+//   // Reset form fields
+//   document.getElementById('albumName').value = '';
+//   document.getElementById('albumDate').value = '';
+//   document.getElementById('albumTags').value = '';
+
+//   showCategory(category);
+// }
+
+
+// // NEW CREATE ALBUM
 async function createAlbum() {
   const name = document.getElementById('albumName').value.trim();
   if (!name) { showToast('Please enter an album name.'); return; }
@@ -637,27 +679,34 @@ async function createAlbum() {
   const tagsRaw  = document.getElementById('albumTags').value;
   const tags     = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
 
-  // Prepend sport to tags if not already present
-  if (sport && !tags.includes(sport)) tags.unshift(sport);
+  const res = await fetch('/api/albums', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: name, category_id: category, sport, date, tags })
+  });
+  const data = await res.json();
+  if (!res.ok) { showToast(data.error || 'Failed to create album.'); return; }
 
-  const album = {
-    id:        'album_' + Date.now(),
-    name,
-    category,
-    sport,
-    date,
-    tags,
-    cover:     pendingCoverDataUrl || null,
-    photos:    [],
-    createdAt: new Date().toISOString()
-  };
+  if (pendingCoverDataUrl) {
+    await fetch('/api/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        records: [{
+          album_id: data.album_id,
+          album_title: name,
+          category_id: category,
+          file_name: pendingCoverDataUrl.split('/').pop(),
+          file_path: pendingCoverDataUrl
+        }]
+      })
+    });
+  }
 
-  db.albums.push(album);
-  await saveDb(); // Persist to server before closing panel
+  await loadDb();
   closeAdmin();
   showToast(`Album "${name}" created!`);
 
-  // Reset form fields
   document.getElementById('albumName').value = '';
   document.getElementById('albumDate').value = '';
   document.getElementById('albumTags').value = '';
