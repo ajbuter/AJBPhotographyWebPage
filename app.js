@@ -67,6 +67,12 @@ let lightboxIndex = 0;
 /** Base64 or URL of the pending cover image before album is saved */
 let pendingCoverDataUrl = null;
 
+/** Pending cover URL selected in the Edit Album tab before saving */
+let pendingEditCoverUrl = null;
+
+/** Whether the cover was modified in the Edit Album tab since loading */
+let pendingEditCoverChanged = false;
+
 /** Array of URLs for photos staged for upload but not yet committed to an album */
 let pendingPhotoDataUrls = [];
 
@@ -94,6 +100,16 @@ async function saveDb() {
   });
   const data = await res.json();
   console.log('[db] saveDb response:', data);
+}
+
+/**
+ * Returns the /thumbs/ URL for local /uploads/ files, leaving external URLs intact.
+ * @param {string} url - Original image URL
+ * @returns {string} Thumbnail URL
+ */
+function getThumbUrl(url) {
+  if (!url) return '';
+  return url.startsWith('/uploads/') ? '/thumbs/' + url.slice('/uploads/'.length) : url;
 }
 
 /**
@@ -468,8 +484,10 @@ function openAdmin(tab) {
 function closeAdmin() {
   document.getElementById('adminPanel').classList.remove('open');
   document.body.style.overflow = '';
-  pendingCoverDataUrl  = null;
-  pendingPhotoDataUrls = [];
+  pendingCoverDataUrl     = null;
+  pendingEditCoverUrl     = null;
+  pendingEditCoverChanged = false;
+  pendingPhotoDataUrls    = [];
   document.getElementById('uploadPreview').innerHTML        = '';
   document.getElementById('editUploadPreview').innerHTML    = '';
   document.getElementById('coverPreviewWrap').style.display = 'none';
@@ -641,7 +659,7 @@ async function createAlbum() {
   const res = await fetch('/api/albums', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: name, category_id: category, sport, date, tags })
+    body: JSON.stringify({ title: name, category_id: category, sport, date, tags, cover_url: pendingCoverDataUrl || null })
   });
   const data = await res.json();
   if (!res.ok) { showToast(data.error || 'Failed to create album.'); return; }
@@ -779,27 +797,44 @@ function loadAlbumForEdit() {
     if (sportSel) sportSel.value = album.sport;
   }
 
-  const coverImg = document.getElementById('editCoverCurrentImg');
-  if (coverImg) coverImg.src = album.cover || '';
+  pendingEditCoverUrl     = album.cover || null;
+  pendingEditCoverChanged = false;
 
+  const coverImg = document.getElementById('editCoverCurrentImg');
+  if (coverImg) coverImg.src = pendingEditCoverUrl || '';
+
+  renderEditPhotosGrid(album);
+
+  document.getElementById('editUploadPreview').innerHTML = '';
+}
+
+/**
+ * Renders the photo thumbnail grid in the Edit Album tab and marks the active cover.
+ * @param {Object} album - The album object being edited
+ */
+function renderEditPhotosGrid(album) {
   const grid   = document.getElementById('editPhotosGrid');
-  const photos = album.photos || [];
+  const photos = album?.photos || [];
   document.getElementById('editPhotoCount').textContent = `(${photos.length})`;
 
   if (photos.length === 0) {
     grid.innerHTML = '<p style="color:var(--muted);font-size:0.8rem;">No photos yet.</p>';
-  } else {
-    grid.innerHTML = photos.map(p => `
-      <div class="edit-photo-item" id="edit-photo-${p.id}" style="position:relative;">
-        <img src="${p.url.replace('upload','thumb')}" alt=""
-             style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--border);cursor:pointer;"
-             onclick="setEditCover('${albumId}','${p.url}')">
-        <button onclick="removePhotoFromAlbum('${albumId}','${p.id}')"
-                style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,0.7);border:none;color:#fff;border-radius:50%;width:20px;height:20px;font-size:0.65rem;cursor:pointer;line-height:1;">✕</button>
-      </div>`).join('');
+    return;
   }
 
-  document.getElementById('editUploadPreview').innerHTML = '';
+  grid.innerHTML = photos.map(p => {
+    const isCover = p.url === pendingEditCoverUrl;
+    const safeUrl = (p.url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    return `
+      <div class="edit-photo-item" id="edit-photo-${p.id}" style="position:relative;">
+        <img src="${getThumbUrl(p.url)}" alt="" data-url="${safeUrl}"
+             style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid ${isCover ? 'var(--cyan)' : 'var(--border)'};cursor:pointer;"
+             onclick="setEditCover('${album.id}', this.dataset.url)">
+        ${isCover ? '<span class="edit-photo-badge">Cover</span>' : ''}
+        <button onclick="removePhotoFromAlbum('${album.id}','${p.id}')"
+                style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,0.7);border:none;color:#fff;border-radius:50%;width:20px;height:20px;font-size:0.65rem;cursor:pointer;line-height:1;">✕</button>
+      </div>`;
+  }).join('');
 }
 
 /**
@@ -810,17 +845,22 @@ function toggleEditSportGroup() {
   document.getElementById('editSportTypeGroup').style.display = cat === 'sports' ? 'block' : 'none';
 }
 
-/** Sets the cover of the album being edited to the given photo URL. */
+/** Stages a photo URL as the pending cover for the album being edited. */
 function setEditCover(albumId, url) {
   const album = db.albums.find(a => a.id === albumId);
   if (!album) return;
-  album.cover = url;
+  pendingEditCoverUrl     = url;
+  pendingEditCoverChanged = true;
   document.getElementById('editCoverCurrentImg').src = url;
+  renderEditPhotosGrid(album);
   showToast('Cover updated — save to confirm.');
 }
 
-/** Removes a single photo from an album in the edit panel (in-memory; save to persist). */
+/** Removes a single photo from an album immediately in MariaDB and updates the edit grid. */
 async function removePhotoFromAlbum(albumId, photoId) {
+  const prevAlbum    = db.albums.find(a => a.id === albumId);
+  const removedPhoto = prevAlbum?.photos?.find(p => p.id === photoId);
+
   const res = await fetch('/api/delete', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
@@ -829,10 +869,14 @@ async function removePhotoFromAlbum(albumId, photoId) {
   if (!res.ok) { showToast('Failed to delete photo.'); return; }
 
   await loadDb();
-  const el = document.getElementById(`edit-photo-${photoId}`);
-  if (el) el.remove();
   const album = db.albums.find(a => a.id === albumId);
-  document.getElementById('editPhotoCount').textContent = `(${(album?.photos || []).length})`;
+  if (removedPhoto && pendingEditCoverUrl === removedPhoto.url) {
+    pendingEditCoverUrl     = album?.cover || null;
+    pendingEditCoverChanged = false;
+    const coverImg = document.getElementById('editCoverCurrentImg');
+    if (coverImg) coverImg.src = pendingEditCoverUrl || '';
+  }
+  renderEditPhotosGrid(album);
   showToast('Photo deleted.');
 }
 
@@ -843,12 +887,17 @@ async function handleEditCoverUpload(e) {
   const formData = new FormData();
   formData.append('photos', file);
   const res  = await fetch('/api/upload', { method: 'POST', body: formData });
-  const data = await res.json();
-  const url  = data.urls[0];
+  const data = await res.json().catch(() => ({}));
+  e.target.value = '';
+  if (!res.ok || !data.urls?.length) { showToast(data.error || 'Failed to upload cover.'); return; }
+
+  const url = data.urls[0];
+  pendingEditCoverUrl     = url;
+  pendingEditCoverChanged = true;
   document.getElementById('editCoverCurrentImg').src = url;
   const sel   = document.getElementById('editAlbumSelect');
   const album = db.albums.find(a => a.id === sel?.value);
-  if (album) album.cover = url;
+  if (album) renderEditPhotosGrid(album);
   showToast('Cover image updated — save to confirm.');
 }
 
@@ -877,7 +926,12 @@ async function handleEditMorePhotos(e) {
   }
   await loadDb();
   const updated = db.albums.find(a => a.id === album.id);
-  document.getElementById('editPhotoCount').textContent = `(${(updated?.photos || []).length})`;
+  if (!pendingEditCoverChanged) {
+    pendingEditCoverUrl = updated?.cover || null;
+    const coverImg = document.getElementById('editCoverCurrentImg');
+    if (coverImg) coverImg.src = pendingEditCoverUrl || '';
+  }
+  renderEditPhotosGrid(updated);
   showToast('Photos uploaded!');
 }
 
@@ -891,16 +945,22 @@ async function saveAlbumEdits() {
   const category = document.getElementById('editAlbumCategory').value;
   const date     = document.getElementById('editAlbumDate').value || null;
 
+  const fields = { title, category_id: category, event_date: date };
+  if (pendingEditCoverChanged) {
+    fields.cover_url = pendingEditCoverUrl;
+  }
+
   const res = await fetch('/api/edit', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       entity: 'album',
       id: album.id,
-      fields: { title, category_id: category, event_date: date }
+      fields
     })
   });
-  if (!res.ok) { showToast('Failed to save changes.'); return; }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || 'Failed to save changes.'); return; }
 
   await loadDb();
   closeAdmin();

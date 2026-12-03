@@ -230,6 +230,20 @@ function attachAlbumTags(PDO $pdo, array $albums): array {
     return $albums;
 }
 
+// Ensure ALBUM has a cover_url column (call outside transactions; DDL auto-commits in MariaDB)
+function ensureAlbumCoverColumn(PDO $pdo): bool {
+    static $hasCol = null;
+    if ($hasCol !== null) return $hasCol;
+    try {
+        $st = $pdo->query("SHOW COLUMNS FROM ALBUM LIKE 'cover_url'");
+        if ($st && $st->fetch()) return $hasCol = true;
+        $pdo->exec('ALTER TABLE ALBUM ADD COLUMN cover_url VARCHAR(512) NULL DEFAULT NULL');
+        return $hasCol = true;
+    } catch (Throwable $e) {
+        return $hasCol = false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // STATIC MEDIA ROUTES
 // ---------------------------------------------------------------------------
@@ -411,6 +425,7 @@ try {
 
     // GET /api/db — full nested dump for the GUI (albums > photos > metadata/tags) 
     if ($uri === '/api/db' && $method === 'GET') {
+        ensureAlbumCoverColumn($pdo);
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
         $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
@@ -434,7 +449,9 @@ try {
             $ps  = $photosByAlb[$aid] ?? [];
             $sport = null; $tagNames = [];
             foreach ($alb['tags'] as $t) { $tagNames[] = $t['tag_value']; if (strtolower($t['tag_name']) === 'sport') $sport = $t['tag_value']; }
-            $albums[] = ['id' => $aid, 'album_id' => $aid, 'name' => $alb['title'], 'title' => $alb['title'], 'category' => $alb['category_id'], 'category_id' => $alb['category_id'], 'location' => $alb['location'], 'sport' => $sport, 'date' => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null, 'event_date' => $alb['event_date'] !== null ? (int) $alb['event_date'] : null, 'tags' => $tagNames, 'cover' => $ps[0]['url'] ?? null, 'photos' => $ps];
+            // Prefer stored cover_url, falling back to the first photo in the album
+            $cover = !empty($alb['cover_url']) ? $alb['cover_url'] : ($ps[0]['url'] ?? null);
+            $albums[] = ['id' => $aid, 'album_id' => $aid, 'name' => $alb['title'], 'title' => $alb['title'], 'category' => $alb['category_id'], 'category_id' => $alb['category_id'], 'location' => $alb['location'], 'sport' => $sport, 'date' => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null, 'event_date' => $alb['event_date'] !== null ? (int) $alb['event_date'] : null, 'tags' => $tagNames, 'cover' => $cover, 'photos' => $ps];
         }
         jsonResponse(['collections' => $collections, 'categories' => $categories, 'albums' => $albums]);
     }
@@ -545,9 +562,16 @@ try {
         $catId = trim((string) ($b['category_id'] ?? $b['category'] ?? ''));
         if ($title === '' || $catId === '') jsonResponse(['error' => 'title and category_id required'], 400);
         $aid = trim((string) ($b['album_id'] ?? '')) ?: genId('album');
+        $hasCoverCol = ensureAlbumCoverColumn($pdo);
+        $coverRaw = trim((string) ($b['cover_url'] ?? $b['cover'] ?? ''));
+        $coverVal = $coverRaw !== '' ? $coverRaw : null;
         $pdo->beginTransaction();
         try {
-            $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?)')->execute([$aid, $title, $b['location'] ?? null, parseTs($b['event_date'] ?? $b['date'] ?? null), $catId]);
+            if ($hasCoverCol) {
+                $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id, cover_url) VALUES (?, ?, ?, ?, ?, ?)')->execute([$aid, $title, $b['location'] ?? null, parseTs($b['event_date'] ?? $b['date'] ?? null), $catId, $coverVal]);
+            } else {
+                $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?)')->execute([$aid, $title, $b['location'] ?? null, parseTs($b['event_date'] ?? $b['date'] ?? null), $catId]);
+            }
             $link = $pdo->prepare('INSERT IGNORE INTO Album_Tag (album_id, tag_id) VALUES (?, ?)');
             // Shortcut: sport -> "sport" tag
             if (!empty($b['sport'])) $link->execute([$aid, getOrCreateTag($pdo, 'sport', (string) $b['sport'])]);
@@ -572,14 +596,24 @@ try {
         $ent = strtolower(trim((string) ($b['entity'] ?? '')));
         $id  = trim((string) ($b['id'] ?? ''));
         $flds = is_array($b['fields'] ?? null) ? $b['fields'] : [];
+        $hasCoverCol = ($ent === 'album') ? ensureAlbumCoverColumn($pdo) : false;
+        // Accept "cover" as an alias for "cover_url" when editing an album
+        if ($ent === 'album' && array_key_exists('cover', $flds) && !array_key_exists('cover_url', $flds)) {
+            $flds['cover_url'] = $flds['cover'];
+        }
         // entity => [table, primary key, editable columns]
+        $albumCols = ['title', 'location', 'event_date', 'category_id'];
+        if ($hasCoverCol) $albumCols[] = 'cover_url';
         $map = [
-            'album'    => ['ALBUM', 'album_id', ['title', 'location', 'event_date', 'category_id']],
+            'album'    => ['ALBUM', 'album_id', $albumCols],
             'image'    => ['IMAGE', 'image_id', ['file_name', 'file_path', 'file_type', 'file_size', 'album_id']],
             'metadata' => ['METADATA', 'image_id', ['camera', 'lens', 'exposure', 'aperture', 'focal_length', 'shutter_speed', 'date_taken']],
             'tag'      => ['TAG', 'tag_id', ['tag_name', 'tag_value']],
         ];
         if (!isset($map[$ent]) || $id === '' || !$flds) jsonResponse(['error' => 'Invalid edit payload'], 400);
+        if ($ent === 'album' && array_key_exists('cover_url', $flds) && !$hasCoverCol) {
+            jsonResponse(['error' => 'Album cover_url column is missing in database'], 500);
+        }
         [$tbl, $pk, $allowed] = $map[$ent];
         // Build SET clause from allowed fields only
         $sets = []; $params = [];
@@ -587,6 +621,10 @@ try {
             if (!in_array($k, $allowed, true)) continue;
             if (in_array($k, ['event_date', 'date_taken'], true)) $v = parseTs($v);
             elseif (in_array($k, ['file_size', 'focal_length'], true) && $v !== null && $v !== '') $v = (int) $v;
+            elseif ($k === 'cover_url') {
+                $v = is_string($v) ? trim($v) : '';
+                $v = $v !== '' ? $v : null;
+            }
             $sets[] = "$k = ?"; $params[] = $v;
         }
         if (!$sets) jsonResponse(['error' => 'No editable fields'], 400);
@@ -603,6 +641,7 @@ try {
         $ent = strtolower(trim((string) ($b['entity'] ?? $_GET['entity'] ?? '')));
         $id  = trim((string) ($b['id'] ?? $_GET['id'] ?? ''));
         if ($ent === '' || $id === '') jsonResponse(['error' => 'entity and id required'], 400);
+        $hasCoverCol = ($ent === 'album' || $ent === 'image') ? ensureAlbumCoverColumn($pdo) : false;
         $files = []; // collect file paths to remove from disk after commit
         $pdo->beginTransaction();
         try {
@@ -611,16 +650,27 @@ try {
                 $del = $pdo->prepare('DELETE FROM IMAGE WHERE image_id = ?');
             } elseif ($ent === 'album') {
                 $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE album_id = ?'); $s->execute([$id]); $files = $s->fetchAll(PDO::FETCH_COLUMN);
+                if ($hasCoverCol) {
+                    $cs = $pdo->prepare('SELECT cover_url FROM ALBUM WHERE album_id = ?');
+                    $cs->execute([$id]);
+                    $cov = $cs->fetchColumn();
+                    if (is_string($cov) && $cov !== '') $files[] = $cov;
+                }
                 $del = $pdo->prepare('DELETE FROM ALBUM WHERE album_id = ?');
             } elseif ($ent === 'tag') {
                 $del = $pdo->prepare('DELETE FROM TAG WHERE tag_id = ?');
             } else { $pdo->rollBack(); jsonResponse(['error' => 'Unsupported entity'], 400); }
             $del->execute([$id]);
             $cnt = $del->rowCount();
+            // Clear cover_url on any album pointing to the deleted image
+            if ($ent === 'image' && $hasCoverCol && $files) {
+                $clr = $pdo->prepare('UPDATE ALBUM SET cover_url = NULL WHERE cover_url = ?');
+                foreach ($files as $fp) $clr->execute([$fp]);
+            }
             $pdo->commit();
         } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
         // Remove files and thumbnails from disk
-        foreach ($files as $fp) {
+        foreach (array_unique($files) as $fp) {
             if (str_starts_with((string) $fp, '/uploads/')) {
                 $bn = basename(substr((string) $fp, 9));
                 @unlink(UPLOADS_DIR . DIRECTORY_SEPARATOR . $bn);
