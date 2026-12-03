@@ -166,8 +166,18 @@ function extractExif(string $filePath, array $overrides = []): array {
                 $fl = parseFraction($ex['FocalLength']);
                 if ($fl !== null && $fl > 0) $meta['focal_length'] = (int) round($fl);
             }
-            // Shutter speed
-            if (!empty($ex['ExposureTime'])) $meta['shutter_speed'] = (string) $ex['ExposureTime'];
+            // Shutter speed (normalize fractions like "10/2500" -> "1/250s")
+            if (!empty($ex['ExposureTime'])) {
+                $rawExp = trim((string) $ex['ExposureTime']);
+                $expVal = parseFraction($rawExp);
+                if ($expVal !== null && $expVal > 0 && $expVal < 1) {
+                    $meta['shutter_speed'] = '1/' . (int) round(1 / $expVal) . 's';
+                } elseif ($expVal !== null && $expVal >= 1) {
+                    $meta['shutter_speed'] = round($expVal, 2) . 's';
+                } else {
+                    $meta['shutter_speed'] = $rawExp;
+                }
+            }
 
             // Date taken -> UNIX timestamp
             $dtRaw = $ex['DateTimeOriginal'] ?? $ifd0['DateTime'] ?? null;
@@ -244,6 +254,25 @@ function ensureAlbumCoverColumn(PDO $pdo): bool {
     }
 }
 
+// Ensure IMAGE_COMMENT table exists for per-photo visitor comments (call outside transactions)
+function ensureCommentsTable(PDO $pdo): bool {
+    static $ready = null;
+    if ($ready !== null) return $ready;
+    try {
+        $pdo->exec('CREATE TABLE IF NOT EXISTS IMAGE_COMMENT (
+            comment_id VARCHAR(64) PRIMARY KEY,
+            image_id VARCHAR(64) NOT NULL,
+            author_name VARCHAR(100) NOT NULL DEFAULT "Guest",
+            body TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            INDEX idx_comment_image_created (image_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        return $ready = true;
+    } catch (Throwable $e) {
+        return $ready = false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // STATIC MEDIA ROUTES
 // ---------------------------------------------------------------------------
@@ -251,21 +280,39 @@ function ensureAlbumCoverColumn(PDO $pdo): bool {
 // Serve original uploaded images
 if (str_starts_with($uri, '/uploads/')) {
     $f = safeFile(UPLOADS_DIR, substr($uri, 9));
-    if ($f) { header('Content-Type: ' . (mime_content_type($f) ?: 'application/octet-stream')); readfile($f); exit; }
+    if ($f) {
+        header('Content-Type: ' . (mime_content_type($f) ?: 'application/octet-stream'));
+        header('Cache-Control: public, max-age=31536000, immutable');
+        readfile($f);
+        exit;
+    }
     http_response_code(404); exit('Not found');
 }
 // Serve thumbnails (generate on demand if missing)
 if (str_starts_with($uri, '/thumbs/')) {
     $rel = substr($uri, 8);
     $f = safeFile(THUMBS_DIR, $rel);
-    if ($f) { header('Content-Type: image/jpeg'); readfile($f); exit; }
+    if ($f) {
+        header('Content-Type: image/jpeg');
+        header('Cache-Control: public, max-age=31536000, immutable');
+        readfile($f);
+        exit;
+    }
     // No cached thumb: build one from the original
     $orig = safeFile(UPLOADS_DIR, $rel);
     if ($orig) {
         $dst = THUMBS_DIR . DIRECTORY_SEPARATOR . basename($orig);
-        if (makeThumb($orig, $dst, 300) && is_file($dst)) { header('Content-Type: image/jpeg'); readfile($dst); exit; }
+        if (makeThumb($orig, $dst, 300) && is_file($dst)) {
+            header('Content-Type: image/jpeg');
+            header('Cache-Control: public, max-age=31536000, immutable');
+            readfile($dst);
+            exit;
+        }
         // Fall back to the original if thumbnailing fails
-        header('Content-Type: ' . (mime_content_type($orig) ?: 'application/octet-stream')); readfile($orig); exit;
+        header('Content-Type: ' . (mime_content_type($orig) ?: 'application/octet-stream'));
+        header('Cache-Control: public, max-age=31536000, immutable');
+        readfile($orig);
+        exit;
     }
     http_response_code(404); exit('Not found');
 }
@@ -426,10 +473,17 @@ try {
     // GET /api/db — full nested dump for the GUI (albums > photos > metadata/tags) 
     if ($uri === '/api/db' && $method === 'GET') {
         ensureAlbumCoverColumn($pdo);
+        $hasComments = ensureCommentsTable($pdo);
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
         $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
         $imagesRaw   = attachImageTags($pdo, $pdo->query('SELECT i.*, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken FROM IMAGE i LEFT JOIN METADATA m ON m.image_id = i.image_id ORDER BY i.upload_date ASC')->fetchAll());
+        $commentCounts = [];
+        if ($hasComments) {
+            foreach ($pdo->query('SELECT image_id, COUNT(*) AS cnt FROM IMAGE_COMMENT GROUP BY image_id')->fetchAll() as $cr) {
+                $commentCounts[$cr['image_id']] = (int) $cr['cnt'];
+            }
+        }
         // Group images by album for the front end
         $photosByAlb = [];
         foreach ($imagesRaw as $img) {
@@ -438,6 +492,7 @@ try {
                 'file_name' => $img['file_name'], 'file_path' => $img['file_path'], 'file_type' => $img['file_type'],
                 'file_size' => (int) $img['file_size'], 'upload_date' => (int) $img['upload_date'],
                 'like_count' => (int) $img['like_count'], 'dl_count' => (int) $img['dl_count'],
+                'comment_count' => $commentCounts[$img['image_id']] ?? 0,
                 'tags' => $img['tags'],
                 'metadata' => ['meta_id' => $img['meta_id'], 'camera' => $img['camera'], 'lens' => $img['lens'], 'exposure' => $img['exposure'], 'aperture' => $img['aperture'], 'focal_length' => $img['focal_length'] !== null ? (int) $img['focal_length'] : null, 'shutter_speed' => $img['shutter_speed'], 'date_taken' => $img['date_taken'] !== null ? (int) $img['date_taken'] : null],
             ];
@@ -515,7 +570,7 @@ try {
             }
         } else { $files[] = $field; }
         $albumId = trim((string) ($_POST['album_id'] ?? ''));
-        $urls = []; $created = []; $saved = []; // $saved tracks files for cleanup
+        $urls = []; $created = []; $uploaded = []; $saved = []; // $saved tracks files for cleanup
         $pdo->beginTransaction();
         try {
             $insImg  = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)');
@@ -533,12 +588,13 @@ try {
                 if (is_file($thmb)) $saved[] = $thmb;
                 $url = UPLOADS_URL . '/' . $fn;
                 $urls[] = $url;
+                $sz = max(1, (int) filesize($dest));
+                $mime = mime_content_type($dest) ?: 'image/jpeg';
+                $meta = extractExif($dest, $_POST);
+                $uploaded[] = ['file_name' => $safe, 'file_path' => $url, 'file_type' => $mime, 'file_size' => $sz, 'metadata' => $meta];
                 // Only create DB rows if an album was given
                 if ($albumId !== '') {
                     $imgId = genId('img'); $metaId = genId('meta'); $now = time();
-                    $sz = max(1, (int) filesize($dest));
-                    $mime = mime_content_type($dest) ?: 'image/jpeg';
-                    $meta = extractExif($dest, $_POST);
                     $insImg->execute([$imgId, $safe, $url, $mime, $sz, $now, $albumId, $admin['user_id']]);
                     $insMeta->execute([$imgId, $metaId, $meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken'] ?? $now]);
                     $created[] = ['image_id' => $imgId, 'meta_id' => $metaId, 'file_path' => $url, 'metadata' => $meta];
@@ -551,7 +607,7 @@ try {
             foreach ($saved as $p) @unlink($p);
             jsonResponse(['error' => $e->getMessage()], 400);
         }
-        jsonResponse(['ok' => true, 'urls' => $urls, 'images' => $created], 201);
+        jsonResponse(['ok' => true, 'urls' => $urls, 'images' => $created, 'uploaded' => $uploaded], 201);
     }
 
     // POST /api/albums — admin creates an album (including tags if wanted)
@@ -642,14 +698,17 @@ try {
         $id  = trim((string) ($b['id'] ?? $_GET['id'] ?? ''));
         if ($ent === '' || $id === '') jsonResponse(['error' => 'entity and id required'], 400);
         $hasCoverCol = ($ent === 'album' || $ent === 'image') ? ensureAlbumCoverColumn($pdo) : false;
+        $hasComments = ($ent === 'album' || $ent === 'image' || $ent === 'comment') ? ensureCommentsTable($pdo) : false;
         $files = []; // collect file paths to remove from disk after commit
         $pdo->beginTransaction();
         try {
             if ($ent === 'image') {
                 $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE image_id = ?'); $s->execute([$id]); $files = $s->fetchAll(PDO::FETCH_COLUMN);
+                if ($hasComments) $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE image_id = ?')->execute([$id]);
                 $del = $pdo->prepare('DELETE FROM IMAGE WHERE image_id = ?');
             } elseif ($ent === 'album') {
                 $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE album_id = ?'); $s->execute([$id]); $files = $s->fetchAll(PDO::FETCH_COLUMN);
+                if ($hasComments) $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE image_id IN (SELECT image_id FROM IMAGE WHERE album_id = ?)')->execute([$id]);
                 if ($hasCoverCol) {
                     $cs = $pdo->prepare('SELECT cover_url FROM ALBUM WHERE album_id = ?');
                     $cs->execute([$id]);
@@ -659,6 +718,8 @@ try {
                 $del = $pdo->prepare('DELETE FROM ALBUM WHERE album_id = ?');
             } elseif ($ent === 'tag') {
                 $del = $pdo->prepare('DELETE FROM TAG WHERE tag_id = ?');
+            } elseif ($ent === 'comment' && $hasComments) {
+                $del = $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE comment_id = ?');
             } else { $pdo->rollBack(); jsonResponse(['error' => 'Unsupported entity'], 400); }
             $del->execute([$id]);
             $cnt = $del->rowCount();
@@ -704,19 +765,77 @@ try {
         jsonResponse(['ok' => true, 'tag_id' => $tid], 201);
     }
 
-    // POST /api/interact — increment an image's like or download counter
+    // POST /api/interact — update an image's like (like/unlike) or download counter
     if ($uri === '/api/interact' && $method === 'POST') {
         $b = getJsonBody();
         $id = trim((string) ($b['image_id'] ?? ''));
         $act = strtolower(trim((string) ($b['action'] ?? '')));
-        if ($id === '' || !in_array($act, ['like', 'download'], true)) jsonResponse(['error' => 'Invalid action'], 400);
-        $col = $act === 'like' ? 'like_count' : 'dl_count';
-        $st = $pdo->prepare("UPDATE IMAGE SET $col = $col + 1 WHERE image_id = ?");
+        if ($id === '' || !in_array($act, ['like', 'unlike', 'download'], true)) jsonResponse(['error' => 'Invalid action'], 400);
+        $expr = match ($act) {
+            'like'     => 'like_count = like_count + 1',
+            'unlike'   => 'like_count = GREATEST(0, like_count - 1)',
+            'download' => 'dl_count = dl_count + 1',
+        };
+        $st = $pdo->prepare("UPDATE IMAGE SET $expr WHERE image_id = ?");
         $st->execute([$id]);
-        if ($st->rowCount() === 0) jsonResponse(['error' => 'Image not found'], 404);
+        if ($st->rowCount() === 0) {
+            // Confirm image actually exists (unlike on 0 likes may affect 0 rows)
+            $chk = $pdo->prepare('SELECT image_id FROM IMAGE WHERE image_id = ?');
+            $chk->execute([$id]);
+            if (!$chk->fetchColumn()) jsonResponse(['error' => 'Image not found'], 404);
+        }
         $r = $pdo->prepare('SELECT image_id, like_count, dl_count FROM IMAGE WHERE image_id = ?');
         $r->execute([$id]);
         jsonResponse(['ok' => true] + $r->fetch());
+    }
+
+    // GET /api/comments?image_id= — list comments for an image
+    if ($uri === '/api/comments' && $method === 'GET') {
+        $iid = trim((string) ($_GET['image_id'] ?? ''));
+        if ($iid === '') jsonResponse(['error' => 'image_id required'], 400);
+        if (!ensureCommentsTable($pdo)) jsonResponse(['comments' => []]);
+        $st = $pdo->prepare('SELECT comment_id, image_id, author_name, body, created_at FROM IMAGE_COMMENT WHERE image_id = ? ORDER BY created_at DESC');
+        $st->execute([$iid]);
+        jsonResponse(['comments' => $st->fetchAll()]);
+    }
+
+    // POST /api/comments — add a comment to an image
+    if ($uri === '/api/comments' && $method === 'POST') {
+        if (!ensureCommentsTable($pdo)) jsonResponse(['error' => 'Comments table unavailable'], 500);
+        $b = getJsonBody();
+        $iid  = trim((string) ($b['image_id'] ?? ''));
+        $body = trim((string) ($b['body'] ?? ''));
+        $u    = currentUser();
+        $author = trim((string) ($b['author_name'] ?? ''));
+        if ($author === '') $author = ($u && !empty($u['username'])) ? (string) $u['username'] : 'Guest';
+        if ($iid === '' || $body === '') jsonResponse(['error' => 'image_id and comment body required'], 400);
+        if (mb_strlen($body) > 1000) jsonResponse(['error' => 'Comment must be 1000 characters or fewer'], 400);
+        $author = mb_substr($author, 0, 60);
+        $chk = $pdo->prepare('SELECT image_id FROM IMAGE WHERE image_id = ?');
+        $chk->execute([$iid]);
+        if (!$chk->fetchColumn()) jsonResponse(['error' => 'Image not found'], 404);
+        $cid = genId('cmt');
+        $now = time();
+        $pdo->prepare('INSERT INTO IMAGE_COMMENT (comment_id, image_id, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)')->execute([$cid, $iid, $author, $body, $now]);
+        $cntSt = $pdo->prepare('SELECT COUNT(*) FROM IMAGE_COMMENT WHERE image_id = ?');
+        $cntSt->execute([$iid]);
+        jsonResponse([
+            'ok' => true,
+            'comment' => ['comment_id' => $cid, 'image_id' => $iid, 'author_name' => $author, 'body' => $body, 'created_at' => $now],
+            'comment_count' => (int) $cntSt->fetchColumn(),
+        ], 201);
+    }
+
+    // DELETE /api/comments — admin removes a comment
+    if ($uri === '/api/comments' && $method === 'DELETE') {
+        requireAdmin();
+        if (!ensureCommentsTable($pdo)) jsonResponse(['error' => 'Comments table unavailable'], 500);
+        $b = getJsonBody();
+        $cid = trim((string) ($b['id'] ?? $b['comment_id'] ?? $_GET['id'] ?? ''));
+        if ($cid === '') jsonResponse(['error' => 'comment id required'], 400);
+        $st = $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE comment_id = ?');
+        $st->execute([$cid]);
+        jsonResponse(['ok' => true, 'rows_deleted' => $st->rowCount()]);
     }
 
     // GET /api/download-album?id= — zip an album's images and add to download counts
@@ -794,17 +913,24 @@ try {
     if ($uri === '/api/import' && $method === 'POST') {
         $admin = requireAdmin();
         $records = [];
+        $fallbackAlbumId = trim((string) ($_POST['album_id'] ?? ''));
         // Read records from uploaded file (JSON or CSV)
         if (!empty($_FILES['file']) && $_FILES['file']['error'] === UPLOAD_ERR_OK) {
             $tmp = $_FILES['file']['tmp_name'];
             $ext = strtolower(pathinfo((string) $_FILES['file']['name'], PATHINFO_EXTENSION));
             if ($ext === 'json') {
                 $d = json_decode((string) file_get_contents($tmp), true);
-                $records = is_array($d['records'] ?? null) ? $d['records'] : (is_array($d) ? $d : []);
+                if (is_array($d['records'] ?? null)) $records = $d['records'];
+                elseif (is_array($d['urls'] ?? null)) $records = array_map(static fn($u) => ['file_path' => (string) $u], $d['urls']);
+                elseif (is_array($d)) $records = $d;
             } elseif ($ext === 'csv' && ($fp = fopen($tmp, 'r')) !== false) {
                 $hdr = fgetcsv($fp, 0, ',', '"', '');
-                if (is_array($hdr)) {
+                if (is_array($hdr) && isset($hdr[0])) {
+                    // Strip UTF-8 BOM if exported from Excel
+                    $hdr[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string) $hdr[0]);
+                    $hdr = array_map('trim', $hdr);
                     while (($row = fgetcsv($fp, 0, ',', '"', '')) !== false) {
+                        if ($row === [null] || count(array_filter($row, static fn($v) => trim((string) $v) !== '')) === 0) continue;
                         if (count($row) === count($hdr)) $records[] = array_combine($hdr, $row);
                     }
                 }
@@ -813,6 +939,7 @@ try {
         } else {
             // or read records from a raw JSON body
             $b = getJsonBody();
+            $fallbackAlbumId = $fallbackAlbumId ?: trim((string) ($b['album_id'] ?? ''));
             $records = is_array($b['records'] ?? null) ? $b['records'] : $b;
         }
         if (!$records || !is_array($records)) jsonResponse(['error' => 'No import records'], 400);
@@ -820,23 +947,53 @@ try {
         // import
         $pdo->beginTransaction();
         try {
-            // Upserts so re-importing the same IDs updates instead of dying
-            $upAlb  = $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE title = VALUES(title), location = VALUES(location)');
+            // Upserts so re-importing the same IDs updates without clobbering existing album titles
+            $upAlb  = $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE title = IF(?, VALUES(title), title), location = COALESCE(VALUES(location), location)');
             $upImg  = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE file_name = VALUES(file_name), file_path = VALUES(file_path)');
-            $upMeta = $pdo->prepare('INSERT INTO METADATA (image_id, meta_id, camera, lens, exposure, aperture, focal_length, shutter_speed, date_taken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE camera = VALUES(camera), lens = VALUES(lens)');
+            $upMeta = $pdo->prepare('INSERT INTO METADATA (image_id, meta_id, camera, lens, exposure, aperture, focal_length, shutter_speed, date_taken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE camera = COALESCE(VALUES(camera), camera), lens = COALESCE(VALUES(lens), lens), exposure = COALESCE(VALUES(exposure), exposure), aperture = COALESCE(VALUES(aperture), aperture), focal_length = COALESCE(VALUES(focal_length), focal_length), shutter_speed = COALESCE(VALUES(shutter_speed), shutter_speed), date_taken = COALESCE(VALUES(date_taken), date_taken)');
             $linkT  = $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)');
             foreach ($records as $rec) {
-                // Required fields
-                $aid = trim((string) ($rec['album_id'] ?? ''));
+                if (is_string($rec)) $rec = ['file_path' => $rec];
+                if (!is_array($rec)) continue;
+                // Required fields (allow album_id fallback and derive file_name from file_path if omitted)
+                $aid = trim((string) ($rec['album_id'] ?? $fallbackAlbumId));
+                $fp  = trim((string) ($rec['file_path'] ?? $rec['url'] ?? ''));
                 $fn  = trim((string) ($rec['file_name'] ?? ''));
-                $fp  = trim((string) ($rec['file_path'] ?? ''));
+                if ($fn === '' && $fp !== '') {
+                    $fn = basename((string) (parse_url($fp, PHP_URL_PATH) ?: $fp)) ?: 'photo.jpg';
+                }
                 if ($aid === '' || $fn === '' || $fp === '') throw new RuntimeException('Missing album_id, file_name, or file_path');
                 $iid = trim((string) ($rec['image_id'] ?? '')) ?: genId('img');
                 $mid = trim((string) ($rec['meta_id'] ?? ''))  ?: genId('meta');
+                // Automatically extract EXIF from local /uploads/ files when fields are not overridden
+                $localFile = str_starts_with($fp, '/uploads/') ? safeFile(UPLOADS_DIR, substr($fp, 9)) : null;
+                $exifOverrides = array_filter([
+                    'camera'        => $rec['camera'] ?? null,
+                    'lens'          => $rec['lens'] ?? null,
+                    'exposure'      => $rec['exposure'] ?? null,
+                    'aperture'      => $rec['aperture'] ?? null,
+                    'focal_length'  => $rec['focal_length'] ?? null,
+                    'shutter_speed' => $rec['shutter_speed'] ?? null,
+                    'date_taken'    => $rec['date_taken'] ?? null,
+                ], static fn($v) => $v !== null && $v !== '');
+                $meta = $localFile ? extractExif($localFile, $exifOverrides) : [
+                    'camera'        => $exifOverrides['camera'] ?? null,
+                    'lens'          => $exifOverrides['lens'] ?? null,
+                    'exposure'      => $exifOverrides['exposure'] ?? null,
+                    'aperture'      => $exifOverrides['aperture'] ?? null,
+                    'focal_length'  => isset($exifOverrides['focal_length']) ? (int) $exifOverrides['focal_length'] : null,
+                    'shutter_speed' => $exifOverrides['shutter_speed'] ?? null,
+                    'date_taken'    => isset($exifOverrides['date_taken']) ? parseTs($exifOverrides['date_taken']) : null,
+                ];
+                $sz   = ($rec['file_size'] ?? '') !== '' ? max(1, (int) $rec['file_size']) : ($localFile ? max(1, (int) filesize($localFile)) : 100000);
+                $mime = !empty($rec['file_type']) ? (string) $rec['file_type'] : ($localFile ? (mime_content_type($localFile) ?: 'image/jpeg') : 'image/jpeg');
+                $explicitTitle = trim((string) ($rec['album_title'] ?? ''));
+                $explicitLoc   = isset($rec['location']) && trim((string) $rec['location']) !== '' ? trim((string) $rec['location']) : null;
+                $upDate        = parseTs($rec['upload_date'] ?? $now) ?? $now;
                 // Upsert album, image, then metadata
-                $upAlb->execute([$aid, $rec['album_title'] ?? 'Imported Album', $rec['location'] ?? null, parseTs($rec['event_date'] ?? null), $rec['category_id'] ?? 'events']);
-                $upImg->execute([$iid, $fn, $fp, $rec['file_type'] ?? 'image/jpeg', max(1, (int) ($rec['file_size'] ?? 100000)), parseTs($rec['upload_date'] ?? $now) ?? $now, (int) ($rec['like_count'] ?? 0), (int) ($rec['dl_count'] ?? 0), $aid, $admin['user_id']]);
-                $upMeta->execute([$iid, $mid, $rec['camera'] ?? null, $rec['lens'] ?? null, $rec['exposure'] ?? null, $rec['aperture'] ?? null, ($rec['focal_length'] ?? '') !== '' ? (int) $rec['focal_length'] : null, $rec['shutter_speed'] ?? null, parseTs($rec['date_taken'] ?? null)]);
+                $upAlb->execute([$aid, $explicitTitle !== '' ? $explicitTitle : 'Imported Album', $explicitLoc, parseTs($rec['event_date'] ?? null), !empty($rec['category_id']) ? (string) $rec['category_id'] : 'events', $explicitTitle !== '' ? 1 : 0]);
+                $upImg->execute([$iid, $fn, $fp, $mime, $sz, $upDate, (int) ($rec['like_count'] ?? 0), (int) ($rec['dl_count'] ?? 0), $aid, $admin['user_id']]);
+                $upMeta->execute([$iid, $mid, $meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken']]);
                 // Tags arrive as "name:value; name:value"
                 if (!empty($rec['tags'])) {
                     foreach (array_filter(array_map('trim', explode(';', (string) $rec['tags']))) as $pair) {

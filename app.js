@@ -58,10 +58,16 @@ let currentAlbumId = null;
 /** The currently active sport filter in the sports category ("All" or a sport name) */
 let currentSportFilter = 'All';
 
+/** Current sort mode for the album photo grid (default: timestamp taken) */
+let currentAlbumSort = 'date_taken_asc';
+
 /** Array of image URLs for the currently open album — used by the lightbox */
 let lightboxImages = [];
 
-/** Index of the currently displayed image within lightboxImages */
+/** Array of full photo objects (in sorted order) for the currently open album */
+let lightboxPhotos = [];
+
+/** Index of the currently displayed image within lightboxImages / lightboxPhotos */
 let lightboxIndex = 0;
 
 /** Base64 or URL of the pending cover image before album is saved */
@@ -76,7 +82,10 @@ let pendingEditCoverChanged = false;
 /** Array of URLs for photos staged for upload but not yet committed to an album */
 let pendingPhotoDataUrls = [];
 
-/** Which photo input tab is active: "upload" | "url" | "lightroom" */
+/** Staged JSON/CSV import files selected in the Add Photos tab */
+let pendingImportFiles = { json: null, csv: null };
+
+/** Which photo input tab is active: "upload" | "url" | "json" | "csv" | "lightroom" */
 let currentPhotoTab = 'upload';
 
 /** Whether the current visitor is on the local network (set during init) */
@@ -103,6 +112,20 @@ async function saveDb() {
 }
 
 /**
+ * Escapes HTML special characters for safe DOM injection.
+ * @param {string} str - Raw string
+ * @returns {string} Escaped string
+ */
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
  * Returns the /thumbs/ URL for local /uploads/ files, leaving external URLs intact.
  * @param {string} url - Original image URL
  * @returns {string} Thumbnail URL
@@ -110,6 +133,20 @@ async function saveDb() {
 function getThumbUrl(url) {
   if (!url) return '';
   return url.startsWith('/uploads/') ? '/thumbs/' + url.slice('/uploads/'.length) : url;
+}
+
+/** LocalStorage helpers for tracking liked photo IDs in this browser */
+function getLikedPhotoSet() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem('ajb_liked_images') || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+function saveLikedPhotoSet(set) {
+  try {
+    localStorage.setItem('ajb_liked_images', JSON.stringify(Array.from(set)));
+  } catch { /* ignore storage quota errors */ }
 }
 
 /**
@@ -180,7 +217,8 @@ function showCategory(cat, sportFilter = 'All') {
  * @param {string} albumId - The album's unique ID (e.g. "album_1776106685061")
  */
 function showAlbum(albumId) {
-  currentAlbumId = albumId;
+  currentAlbumId   = albumId;
+  currentAlbumSort = 'date_taken_asc';
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('albumPage').classList.add('active');
   renderAlbumPage();
@@ -353,18 +391,66 @@ function renderAlbumPage() {
   document.getElementById('albumTagDisplay').textContent  = album.sport || album.category;
   document.getElementById('albumDateDisplay').textContent = dateStr;
 
+  const sortSel = document.getElementById('albumPhotoSort');
+  if (sortSel) sortSel.value = currentAlbumSort;
+
   renderPhotosGrid(album);
 }
 
 /**
+ * Updates the active sort mode for the current album and re-renders its grid.
+ * @param {string} sortKey - Selected sort option key
+ */
+function changeAlbumSort(sortKey) {
+  currentAlbumSort = sortKey || 'date_taken_asc';
+  const album = db.albums.find(a => a.id === currentAlbumId);
+  if (album) renderPhotosGrid(album);
+}
+
+/**
+ * Returns a sorted copy of an album's photos according to the active sort key.
+ * Defaults to sorting by timestamp taken (falling back to upload_date when missing).
+ *
+ * @param {Array} photos - Raw photo objects
+ * @param {string} sortKey - Sort key
+ * @returns {Array} Sorted copy of photos
+ */
+function sortAlbumPhotos(photos, sortKey = 'date_taken_asc') {
+  const takenTs = p => p.metadata?.date_taken ?? p.upload_date ?? 0;
+  return [...photos].sort((a, b) => {
+    switch (sortKey) {
+      case 'date_taken_desc':
+        return (takenTs(b) - takenTs(a)) || ((b.upload_date || 0) - (a.upload_date || 0));
+      case 'upload_date_desc':
+        return (b.upload_date || 0) - (a.upload_date || 0);
+      case 'upload_date_asc':
+        return (a.upload_date || 0) - (b.upload_date || 0);
+      case 'likes_desc':
+        return ((b.like_count || 0) - (a.like_count || 0)) || (takenTs(a) - takenTs(b));
+      case 'downloads_desc':
+        return ((b.dl_count || 0) - (a.dl_count || 0)) || (takenTs(a) - takenTs(b));
+      case 'name_asc':
+        return (a.file_name || '').localeCompare(b.file_name || '');
+      case 'date_taken_asc':
+      default:
+        return (takenTs(a) - takenTs(b)) || ((a.upload_date || 0) - (b.upload_date || 0));
+    }
+  });
+}
+
+/**
  * Renders the photo grid for the given album.
- * Also populates the lightboxImages array used by the lightbox viewer.
+ * Also populates lightboxPhotos / lightboxImages in the exact sorted order.
  *
  * @param {Object} album - The album object from db.albums
  */
 function renderPhotosGrid(album) {
   const grid   = document.getElementById('albumPhotosGrid');
-  const photos = album.photos || [];
+  const raw    = album.photos || [];
+  const photos = sortAlbumPhotos(raw, currentAlbumSort);
+
+  const countEl = document.getElementById('albumPhotoCount');
+  if (countEl) countEl.textContent = `${photos.length} photo${photos.length !== 1 ? 's' : ''}`;
 
   // Empty state — shown when album has no photos yet
   if (photos.length === 0) {
@@ -373,56 +459,155 @@ function renderPhotosGrid(album) {
         <div class="empty-state-icon">📸</div>
         <p class="empty-state-text">No photos yet. Click "+ Add Photos" to get started.</p>
       </div>`;
+    lightboxPhotos = [];
     lightboxImages = [];
     return;
   }
 
-  // Build flat array of image URLs for lightbox navigation
+  // Build ordered arrays for lightbox navigation
+  lightboxPhotos = photos;
   lightboxImages = photos.map(p => p.url);
+  const likedSet = getLikedPhotoSet();
 
   // Render photo tiles — clicking opens the lightbox at that index
-  grid.innerHTML = photos.map((p, i) => `
+  grid.innerHTML = photos.map((p, i) => {
+    const liked = likedSet.has(p.id);
+    const likes = p.like_count || 0;
+    const dls   = p.dl_count || 0;
+    const cmts  = p.comment_count || 0;
+    return `
     <div class="photo-item" onclick="openLightbox(${i})">
-      <img src="${p.url.replace('upload','thumb')}" alt="Photo ${i + 1}" loading="lazy">
+      <img src="${getThumbUrl(p.url)}" alt="${escapeHtml(p.file_name || `Photo ${i + 1}`)}" loading="lazy">
       <div class="photo-item-overlay">
         <span class="photo-item-overlay-icon">⊕</span>
       </div>
-    </div>
-  `).join('');
+      <div class="photo-item-stats">
+        <span class="photo-stat-group">
+          <button type="button" class="photo-like-btn ${liked ? 'liked' : ''}" id="tile-like-${p.id}"
+                  onclick="event.stopPropagation();togglePhotoLike('${p.id}')" title="Like photo">
+            <span>${liked ? '♥' : '♡'}</span>
+            <span id="tile-like-count-${p.id}">${likes}</span>
+          </button>
+        </span>
+        <span class="photo-stat-group">
+          <span id="tile-dl-count-${p.id}" title="Downloads">↓ ${dls}</span>
+          <span id="tile-cmt-count-${p.id}" title="Comments">💬 ${cmts}</span>
+        </span>
+      </div>
+    </div>`;
+  }).join('');
 }
 
 // -----------------------------------------------------------------------------
-// LIGHTBOX
+// LIGHTBOX — Viewer, EXIF metadata, Likes, Downloads, Comments
 // -----------------------------------------------------------------------------
 
 /**
  * Opens the lightbox viewer at the specified photo index.
- * @param {number} index - Index into lightboxImages array
+ * @param {number} index - Index into lightboxPhotos / lightboxImages array
  */
 function openLightbox(index) {
   lightboxIndex = index;
+  toggleLightboxComments(false);
   updateLightbox();
   document.getElementById('lightbox').classList.add('open');
   document.body.style.overflow = 'hidden'; // Prevent background scroll
 }
 
 /**
- * Updates the lightbox to display the current lightboxIndex image.
- * Updates the image src, caption counter, and download link.
+ * Formats EXIF metadata chips for display inside the lightbox.
+ * @param {Object} meta - Metadata object from photo.metadata
+ */
+function renderLightboxExif(meta) {
+  const el = document.getElementById('lightboxExif');
+  if (!el) return;
+  if (!meta) {
+    el.innerHTML = '<span class="lightbox-exif-empty">No EXIF data available</span>';
+    return;
+  }
+
+  const pills = [];
+  if (meta.camera)        pills.push(`📷 ${escapeHtml(meta.camera)}`);
+  if (meta.lens)          pills.push(`🔭 ${escapeHtml(meta.lens)}`);
+  if (meta.focal_length)  pills.push(`${meta.focal_length}mm`);
+  if (meta.aperture)      pills.push(escapeHtml(meta.aperture));
+  if (meta.shutter_speed) pills.push(escapeHtml(meta.shutter_speed));
+  if (meta.exposure)      pills.push(escapeHtml(meta.exposure));
+  if (meta.date_taken) {
+    const dt = new Date(meta.date_taken * 1000).toLocaleString('en-US', {
+      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+    });
+    pills.push(`🕒 ${escapeHtml(dt)}`);
+  }
+
+  el.innerHTML = pills.length
+    ? pills.map(txt => `<span class="lightbox-exif-pill">${txt}</span>`).join('')
+    : '<span class="lightbox-exif-empty">No EXIF data available</span>';
+}
+
+/** Syncs tile and lightbox counters for a photo object. */
+function syncPhotoStatBadges(photo) {
+  if (!photo) return;
+  const liked = getLikedPhotoSet().has(photo.id);
+  const likes = photo.like_count || 0;
+  const dls   = photo.dl_count || 0;
+  const cmts  = photo.comment_count || 0;
+
+  const tileLikeBtn = document.getElementById(`tile-like-${photo.id}`);
+  if (tileLikeBtn) {
+    tileLikeBtn.classList.toggle('liked', liked);
+    tileLikeBtn.querySelector('span').textContent = liked ? '♥' : '♡';
+  }
+  const tileLikeCnt = document.getElementById(`tile-like-count-${photo.id}`);
+  if (tileLikeCnt) tileLikeCnt.textContent = likes;
+  const tileDlCnt = document.getElementById(`tile-dl-count-${photo.id}`);
+  if (tileDlCnt) tileDlCnt.textContent = `↓ ${dls}`;
+  const tileCmtCnt = document.getElementById(`tile-cmt-count-${photo.id}`);
+  if (tileCmtCnt) tileCmtCnt.textContent = `💬 ${cmts}`;
+
+  const activePhoto = lightboxPhotos[lightboxIndex];
+  if (activePhoto && activePhoto.id === photo.id) {
+    const lbLikeBtn = document.getElementById('lightboxLikeBtn');
+    if (lbLikeBtn) lbLikeBtn.classList.toggle('liked', liked);
+    const lbLikeIcon = document.getElementById('lightboxLikeIcon');
+    if (lbLikeIcon) lbLikeIcon.textContent = liked ? '♥' : '♡';
+    const lbLikeCnt = document.getElementById('lightboxLikeCount');
+    if (lbLikeCnt) lbLikeCnt.textContent = likes;
+    const lbDlCnt = document.getElementById('lightboxDlCount');
+    if (lbDlCnt) lbDlCnt.textContent = dls;
+    const lbCmtCnt = document.getElementById('lightboxCommentCount');
+    if (lbCmtCnt) lbCmtCnt.textContent = cmts;
+    const panelCnt = document.getElementById('lightboxCommentsPanelCount');
+    if (panelCnt) panelCnt.textContent = cmts;
+  }
+}
+
+/**
+ * Updates the lightbox to display the current lightboxIndex image,
+ * EXIF metadata, like/download/comment counters, and comments if open.
  */
 function updateLightbox() {
-  const url = lightboxImages[lightboxIndex];
-  document.getElementById('lightboxImg').src             = url;
+  const photo = lightboxPhotos[lightboxIndex];
+  const url   = photo ? photo.url : lightboxImages[lightboxIndex];
+  document.getElementById('lightboxImg').src             = url || '';
   document.getElementById('lightboxCaption').textContent = `${lightboxIndex + 1} / ${lightboxImages.length}`;
 
   const dl     = document.getElementById('lightboxDownload');
-  dl.href      = url;
-  dl.download  = `ajb_photo_${lightboxIndex + 1}.jpg`;
+  dl.href      = url || '#';
+  dl.download  = photo?.file_name || `ajb_photo_${lightboxIndex + 1}.jpg`;
+
+  renderLightboxExif(photo?.metadata);
+  syncPhotoStatBadges(photo);
+
+  if (document.getElementById('lightboxCommentsPanel')?.classList.contains('open') && photo) {
+    loadPhotoComments(photo.id);
+  }
 }
 
 /** Closes the lightbox and restores background scrolling. */
 function closeLightbox() {
   document.getElementById('lightbox').classList.remove('open');
+  toggleLightboxComments(false);
   document.body.style.overflow = '';
 }
 
@@ -431,21 +616,175 @@ function closeLightbox() {
  * @param {number} dir - +1 for next, -1 for previous
  */
 function lightboxNav(dir) {
+  if (!lightboxImages.length) return;
   lightboxIndex = (lightboxIndex + dir + lightboxImages.length) % lightboxImages.length;
   updateLightbox();
 }
 
-// Keyboard navigation — only active when lightbox is open
+/** Finds a photo object by ID in the in-memory db. */
+function findPhotoById(photoId) {
+  for (const alb of db.albums || []) {
+    const found = (alb.photos || []).find(p => p.id === photoId);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Toggles a like on a photo and persists it to MariaDB via POST /api/interact. */
+async function togglePhotoLike(photoId) {
+  const likedSet = getLikedPhotoSet();
+  const isLiked  = likedSet.has(photoId);
+  const action   = isLiked ? 'unlike' : 'like';
+
+  const res  = await fetch('/api/interact', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image_id: photoId, action })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || 'Could not update like.'); return; }
+
+  if (isLiked) likedSet.delete(photoId);
+  else         likedSet.add(photoId);
+  saveLikedPhotoSet(likedSet);
+
+  const photo = findPhotoById(photoId);
+  if (photo) {
+    photo.like_count = data.like_count;
+    photo.dl_count   = data.dl_count;
+    syncPhotoStatBadges(photo);
+  }
+}
+
+/** Toggles like on the photo currently open in the lightbox. */
+function toggleLightboxLike() {
+  const photo = lightboxPhotos[lightboxIndex];
+  if (photo) togglePhotoLike(photo.id);
+}
+
+/** Records an individual photo download via POST /api/interact. */
+async function trackPhotoDownload() {
+  const photo = lightboxPhotos[lightboxIndex];
+  if (!photo) return;
+  try {
+    const res  = await fetch('/api/interact', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_id: photo.id, action: 'download' })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      photo.dl_count = data.dl_count;
+      syncPhotoStatBadges(photo);
+    }
+  } catch { /* download link should proceed even if tracking fails */ }
+}
+
+/** Opens/closes the lightbox comments panel and loads comments when opened. */
+function toggleLightboxComments(forceState) {
+  const panel = document.getElementById('lightboxCommentsPanel');
+  if (!panel) return;
+  const open = typeof forceState === 'boolean' ? forceState : !panel.classList.contains('open');
+  panel.classList.toggle('open', open);
+  const photo = lightboxPhotos[lightboxIndex];
+  if (open && photo) loadPhotoComments(photo.id);
+}
+
+/** Fetches and renders comments for the given photo ID. */
+async function loadPhotoComments(photoId) {
+  const list = document.getElementById('lightboxCommentsList');
+  if (!list) return;
+  list.innerHTML = '<p class="lightbox-comment-empty">Loading comments…</p>';
+
+  const res  = await fetch(`/api/comments?image_id=${encodeURIComponent(photoId)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    list.innerHTML = '<p class="lightbox-comment-empty">Could not load comments.</p>';
+    return;
+  }
+
+  const comments = data.comments || [];
+  const photo = findPhotoById(photoId);
+  if (photo) {
+    photo.comment_count = comments.length;
+    syncPhotoStatBadges(photo);
+  }
+
+  if (comments.length === 0) {
+    list.innerHTML = '<p class="lightbox-comment-empty">No comments yet. Be the first to comment!</p>';
+    return;
+  }
+
+  list.innerHTML = comments.map(c => {
+    const dt = c.created_at
+      ? new Date(c.created_at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+      : '';
+    return `
+      <div class="lightbox-comment-item" id="comment-${escapeHtml(c.comment_id)}">
+        <div class="lightbox-comment-meta">
+          <strong>${escapeHtml(c.author_name || 'Guest')}</strong>
+          <span>
+            <span class="lightbox-comment-date">${escapeHtml(dt)}</span>
+            ${isAdmin ? `<button type="button" class="lightbox-comment-del" onclick="deleteLightboxComment('${escapeHtml(c.comment_id)}','${escapeHtml(photoId)}')" title="Delete comment">✕</button>` : ''}
+          </span>
+        </div>
+        <div class="lightbox-comment-body">${escapeHtml(c.body)}</div>
+      </div>`;
+  }).join('');
+}
+
+/** Submits a new comment for the currently open lightbox photo. */
+async function submitLightboxComment(e) {
+  e.preventDefault();
+  const photo = lightboxPhotos[lightboxIndex];
+  if (!photo) return;
+
+  const authorEl = document.getElementById('commentAuthorInput');
+  const bodyEl   = document.getElementById('commentBodyInput');
+  const body     = bodyEl.value.trim();
+  if (!body) return;
+
+  const res  = await fetch('/api/comments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      image_id: photo.id,
+      author_name: authorEl.value.trim(),
+      body
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || 'Failed to post comment.'); return; }
+
+  bodyEl.value = '';
+  photo.comment_count = data.comment_count ?? ((photo.comment_count || 0) + 1);
+  syncPhotoStatBadges(photo);
+  await loadPhotoComments(photo.id);
+}
+
+/** Admin-only deletion of a comment from the lightbox comments panel. */
+async function deleteLightboxComment(commentId, photoId) {
+  const res = await fetch(`/api/comments?id=${encodeURIComponent(commentId)}`, { method: 'DELETE' });
+  if (!res.ok) { showToast('Failed to delete comment.'); return; }
+  await loadPhotoComments(photoId);
+  showToast('Comment deleted.');
+}
+
+// Keyboard navigation — only active when lightbox is open (ignored while typing)
 document.addEventListener('keydown', e => {
   if (!document.getElementById('lightbox').classList.contains('open')) return;
+  const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName);
+  if (e.key === 'Escape') { closeLightbox(); return; }
+  if (typing) return;
   if (e.key === 'ArrowRight') lightboxNav(1);
   if (e.key === 'ArrowLeft')  lightboxNav(-1);
-  if (e.key === 'Escape')     closeLightbox();
 });
 
-// Click on the lightbox backdrop (not the image) to close
+// Click on the lightbox backdrop (not the image or comments) to close
 document.getElementById('lightbox').addEventListener('click', e => {
-  if (e.target === document.getElementById('lightbox')) closeLightbox();
+  if (e.target === document.getElementById('lightbox') || e.target.classList.contains('lightbox-main')) {
+    closeLightbox();
+  }
 });
 
 // -----------------------------------------------------------------------------
@@ -488,9 +827,18 @@ function closeAdmin() {
   pendingEditCoverUrl     = null;
   pendingEditCoverChanged = false;
   pendingPhotoDataUrls    = [];
+  pendingImportFiles      = { json: null, csv: null };
   document.getElementById('uploadPreview').innerHTML        = '';
   document.getElementById('editUploadPreview').innerHTML    = '';
   document.getElementById('coverPreviewWrap').style.display = 'none';
+  const jsonLbl = document.getElementById('jsonImportFileName');
+  const csvLbl  = document.getElementById('csvImportFileName');
+  if (jsonLbl) jsonLbl.textContent = 'No file selected';
+  if (csvLbl)  csvLbl.textContent  = 'No file selected';
+  const jsonIn = document.getElementById('jsonImportInput');
+  const csvIn  = document.getElementById('csvImportInput');
+  if (jsonIn) jsonIn.value = '';
+  if (csvIn)  csvIn.value  = '';
 }
 
 /**
@@ -512,15 +860,25 @@ function switchAdminTab(tab) {
 }
 
 /**
- * Switches between the photo input sub-tabs (Upload / URL / Lightroom).
- * @param {string} tab - "upload" | "url" | "lightroom"
+ * Switches between the photo input sub-tabs (Upload / URL / JSON / CSV / Lightroom).
+ * @param {string} tab - "upload" | "url" | "json" | "csv" | "lightroom"
  */
 function switchPhotoTab(tab) {
   currentPhotoTab = tab;
-  ['upload', 'url', 'lightroom'].forEach(t => {
-    document.getElementById(`photoTab${t.charAt(0).toUpperCase() + t.slice(1)}`).style.display = t === tab ? 'block' : 'none';
-    document.getElementById(`ptab-${t}`).classList.toggle('active', t === tab);
+  ['upload', 'url', 'json', 'csv', 'lightroom'].forEach(t => {
+    const panel = document.getElementById(`photoTab${t.charAt(0).toUpperCase() + t.slice(1)}`);
+    const btn   = document.getElementById(`ptab-${t}`);
+    if (panel) panel.style.display = t === tab ? 'block' : 'none';
+    if (btn)   btn.classList.toggle('active', t === tab);
   });
+}
+
+/** Stages a JSON or CSV file for bulk import when "Add Photos to Album" is clicked. */
+function handleImportFileSelect(kind, e) {
+  const file = e.target.files?.[0] || null;
+  pendingImportFiles[kind] = file;
+  const label = document.getElementById(`${kind}ImportFileName`);
+  if (label) label.textContent = file ? `${file.name} (${Math.ceil(file.size / 1024)} KB)` : 'No file selected';
 }
 
 /**
@@ -600,7 +958,8 @@ async function handlePhotosUpload(e) {
     formData.append('photos', file);
 
     const res  = await fetch('/api/upload', { method: 'POST', body: formData });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.urls?.length) { showToast(data.error || 'Upload failed.'); continue; }
 
     data.urls.forEach(url => {
       pendingPhotoDataUrls.push(url);
@@ -693,16 +1052,39 @@ async function createAlbum() {
 
 /**
  * Adds staged photos to the selected album and persists the change.
- * Supports two input modes:
- *   - "upload": Uses URLs from pendingPhotoDataUrls (uploaded via /api/upload)
+ * Supports four input modes:
+ *   - "upload": Uses URLs from pendingPhotoDataUrls (uploaded via /api/upload; EXIF extracted on import)
  *   - "url":    Parses URLs pasted into the textarea, one per line
- *
- * If the album has no cover yet, the first new photo is set as cover.
+ *   - "json":   Uploads a staged JSON file to POST /api/import
+ *   - "csv":    Uploads a staged CSV file to POST /api/import
  */
-
 async function addPhotosToAlbum() {
   const albumId = document.getElementById('photoAlbumSelect').value;
-  if (!albumId) { showToast('Select an album first.'); return; }
+  if (!albumId && currentPhotoTab !== 'json' && currentPhotoTab !== 'csv') {
+    showToast('Select an album first.');
+    return;
+  }
+
+  // Handle JSON / CSV file import directly via multipart POST /api/import
+  if (currentPhotoTab === 'json' || currentPhotoTab === 'csv') {
+    const file = pendingImportFiles[currentPhotoTab];
+    if (!file) { showToast(`Select a ${currentPhotoTab.toUpperCase()} file first.`); return; }
+
+    const formData = new FormData();
+    formData.append('file', file);
+    if (albumId) formData.append('album_id', albumId);
+
+    const res  = await fetch('/api/import', { method: 'POST', body: formData });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(data.error || 'Import failed.'); return; }
+
+    await loadDb();
+    closeAdmin();
+    showToast(`Imported ${data.imported_count ?? 0} record(s)!`);
+    if (currentAlbumId) renderAlbumPage();
+    if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
+    return;
+  }
 
   const album = db.albums.find(a => a.id === albumId);
   if (!album) return;

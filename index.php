@@ -272,7 +272,7 @@
               <span class="about-stat-label">Photos</span>
             </div>
             <div>
-              <span class="about-stat-num">4</span>
+              <span class="about-stat-num">5</span>
               <span class="about-stat-label">Categories</span>
             </div>
           </div>
@@ -431,6 +431,22 @@
     </div>
   </div>
   <div class="container">
+    <!-- Album photo count & sort bar -->
+    <div class="album-toolbar">
+      <span class="albums-count" id="albumPhotoCount">— photos</span>
+      <div class="album-sort-wrap">
+        <label class="album-sort-label" for="albumPhotoSort">Sort by</label>
+        <select class="form-select album-sort-select" id="albumPhotoSort" onchange="changeAlbumSort(this.value)">
+          <option value="date_taken_asc">Date Taken (Oldest → Newest)</option>
+          <option value="date_taken_desc">Date Taken (Newest → Oldest)</option>
+          <option value="upload_date_desc">Recently Uploaded</option>
+          <option value="upload_date_asc">Upload Order (Oldest)</option>
+          <option value="likes_desc">Most Liked</option>
+          <option value="downloads_desc">Most Downloaded</option>
+          <option value="name_asc">File Name (A → Z)</option>
+        </select>
+      </div>
+    </div>
     <!-- Photo grid injected by renderPhotosGrid() -->
     <div class="album-photos-grid" id="albumPhotosGrid"></div>
   </div>
@@ -439,22 +455,56 @@
 
 <!-- =============================================================================
      LIGHTBOX
-     Full-screen image viewer with prev/next navigation, caption, and download.
+     Full-screen image viewer with prev/next navigation, EXIF metadata,
+     likes, download count, comments drawer, and download link.
      Opened by openLightbox(index). Closed by clicking backdrop or pressing Esc.
 ============================================================================= -->
 <div class="lightbox" id="lightbox">
   <button class="lightbox-close"            onclick="closeLightbox()">✕</button>
   <button class="lightbox-nav lightbox-prev" onclick="lightboxNav(-1)">‹</button>
-  <div class="lightbox-img-wrap">
-    <img class="lightbox-img" id="lightboxImg" src="" alt="">
+  <div class="lightbox-main">
+    <div class="lightbox-stage">
+      <div class="lightbox-img-wrap">
+        <img class="lightbox-img" id="lightboxImg" src="" alt="">
+      </div>
+      <!-- EXIF metadata bar — dynamically populated from photo.metadata -->
+      <div class="lightbox-exif" id="lightboxExif"></div>
+      <div class="lightbox-footer">
+        <!-- "1 / 12" counter updated by updateLightbox() -->
+        <span class="lightbox-caption" id="lightboxCaption"></span>
+        <!-- Like button & count -->
+        <button class="lightbox-action-btn" id="lightboxLikeBtn" type="button" onclick="toggleLightboxLike()">
+          <span id="lightboxLikeIcon">♡</span>
+          <span id="lightboxLikeCount">0</span>
+        </button>
+        <!-- Comments toggle button & count -->
+        <button class="lightbox-action-btn" id="lightboxCommentToggle" type="button" onclick="toggleLightboxComments()">
+          💬 <span id="lightboxCommentCount">0</span>
+        </button>
+        <!-- Direct download link — href, download attribute, and count updated dynamically -->
+        <a class="btn-download" id="lightboxDownload" download onclick="trackPhotoDownload()">
+          ↓ Download Full Size <span class="lightbox-dl-badge" id="lightboxDlCount">0</span>
+        </a>
+      </div>
+    </div>
+
+    <!-- Comments drawer — toggled by #lightboxCommentToggle -->
+    <aside class="lightbox-comments" id="lightboxCommentsPanel">
+      <div class="lightbox-comments-header">
+        <span>Comments (<span id="lightboxCommentsPanelCount">0</span>)</span>
+        <button type="button" class="lightbox-comments-close" onclick="toggleLightboxComments(false)">✕</button>
+      </div>
+      <div class="lightbox-comments-list" id="lightboxCommentsList"></div>
+      <form class="lightbox-comment-form" onsubmit="submitLightboxComment(event)">
+        <input type="text" class="lightbox-comment-input" id="commentAuthorInput" placeholder="Your name (optional)" maxlength="60">
+        <div class="lightbox-comment-row">
+          <textarea class="lightbox-comment-textarea" id="commentBodyInput" placeholder="Add a comment…" maxlength="1000" required></textarea>
+          <button type="submit" class="lightbox-comment-submit">Post</button>
+        </div>
+      </form>
+    </aside>
   </div>
   <button class="lightbox-nav lightbox-next" onclick="lightboxNav(1)">›</button>
-  <div class="lightbox-footer">
-    <!-- "1 / 12" counter updated by updateLightbox() -->
-    <span class="lightbox-caption" id="lightboxCaption"></span>
-    <!-- Direct download link — href and download attribute set dynamically -->
-    <a class="btn-download" id="lightboxDownload" download>↓ Download Full Size</a>
-  </div>
 </div>
 
 
@@ -563,10 +613,12 @@
           <select class="form-select" id="photoAlbumSelect"></select>
         </div>
 
-        <!-- Sub-tab switcher: Upload Files | Paste URLs | Lightroom -->
-        <div class="admin-tabs" style="margin-top:1rem;margin-bottom:0;">
+        <!-- Sub-tab switcher: Upload Files | Paste URLs | JSON | CSV | Lightroom -->
+        <div class="admin-tabs" style="margin-top:1rem;margin-bottom:0;flex-wrap:wrap;">
           <button class="admin-tab active" onclick="switchPhotoTab('upload')"    id="ptab-upload">Upload Files</button>
           <button class="admin-tab"        onclick="switchPhotoTab('url')"       id="ptab-url">Paste URLs</button>
+          <button class="admin-tab"        onclick="switchPhotoTab('json')"      id="ptab-json">JSON Upload</button>
+          <button class="admin-tab"        onclick="switchPhotoTab('csv')"       id="ptab-csv">CSV Upload</button>
           <button class="admin-tab"        onclick="switchPhotoTab('lightroom')" id="ptab-lightroom">Lightroom</button>
         </div>
 
@@ -576,7 +628,7 @@
             <input type="file" id="photosInput" accept="image/*" multiple onchange="handlePhotosUpload(event)" style="display:none">
             <div class="upload-zone-icon">📷</div>
             <p class="upload-zone-text"><strong>Click or drag</strong> to upload photos</p>
-            <p class="upload-zone-text" style="font-size:0.7rem;margin-top:4px;color:var(--muted)">Multiple files supported · Full JPG downloaded by viewers</p>
+            <p class="upload-zone-text" style="font-size:0.7rem;margin-top:4px;color:var(--muted)">Multiple files supported · EXIF metadata extracted automatically</p>
           </div>
           <!-- Thumbnail grid of pending uploads — populated by handlePhotosUpload() -->
           <div class="upload-preview" id="uploadPreview"></div>
@@ -588,6 +640,40 @@
             <label class="form-label">Image URLs (one per line)</label>
             <textarea class="form-textarea" id="photoUrls" style="min-height:120px;"
               placeholder="https://example.com/photo1.jpg&#10;https://example.com/photo2.jpg"></textarea>
+          </div>
+        </div>
+
+        <!-- SUB-TAB: JSON Upload — bulk import via /api/import -->
+        <div id="photoTabJson" style="display:none;margin-top:1rem;">
+          <div class="upload-zone" onclick="document.getElementById('jsonImportInput').click()">
+            <input type="file" id="jsonImportInput" accept=".json,application/json" onchange="handleImportFileSelect('json', event)" style="display:none">
+            <div class="upload-zone-icon">📄</div>
+            <p class="upload-zone-text"><strong>Click to select</strong> a JSON file</p>
+            <p class="upload-zone-text" id="jsonImportFileName" style="font-size:0.72rem;margin-top:4px;color:var(--muted)">No file selected</p>
+          </div>
+          <div class="lightroom-hint" style="margin-top:0.75rem;margin-bottom:0;">
+            <strong>JSON format</strong>
+            Accepts <code>{"records": [...]}</code> or an array of objects with <code>file_path</code> (plus optional <code>album_id</code>, <code>file_name</code>, <code>camera</code>, <code>lens</code>, <code>aperture</code>, <code>focal_length</code>, <code>shutter_speed</code>, <code>date_taken</code>, <code>tags</code>). Missing <code>album_id</code> uses the selected album above.
+            <div style="margin-top:0.5rem;">
+              <a href="/api/export?format=json" target="_blank" style="color:var(--cyan-dark);font-weight:500;">↓ Download current JSON export template</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB: CSV Upload — bulk import via /api/import -->
+        <div id="photoTabCsv" style="display:none;margin-top:1rem;">
+          <div class="upload-zone" onclick="document.getElementById('csvImportInput').click()">
+            <input type="file" id="csvImportInput" accept=".csv,text/csv" onchange="handleImportFileSelect('csv', event)" style="display:none">
+            <div class="upload-zone-icon">📊</div>
+            <p class="upload-zone-text"><strong>Click to select</strong> a CSV file</p>
+            <p class="upload-zone-text" id="csvImportFileName" style="font-size:0.72rem;margin-top:4px;color:var(--muted)">No file selected</p>
+          </div>
+          <div class="lightroom-hint" style="margin-top:0.75rem;margin-bottom:0;">
+            <strong>CSV columns</strong>
+            Header row with <code>file_path</code> (and optional <code>album_id</code>, <code>file_name</code>, <code>camera</code>, <code>lens</code>, <code>exposure</code>, <code>aperture</code>, <code>focal_length</code>, <code>shutter_speed</code>, <code>date_taken</code>, <code>tags</code>). Rows without <code>album_id</code> use the selected album above.
+            <div style="margin-top:0.5rem;">
+              <a href="/api/export?format=csv" target="_blank" style="color:var(--cyan-dark);font-weight:500;">↓ Download current CSV export template</a>
+            </div>
           </div>
         </div>
 
@@ -727,6 +813,6 @@
 
 
 <!-- Application logic -->
-<script src="app.js"></script>
+<script src="app.js?v=<?php echo filemtime('app.js'); ?>"></script>
 </body>
 </html>
