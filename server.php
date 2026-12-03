@@ -29,6 +29,7 @@ define('THUMBS_DIR',  __DIR__ . '/thumbs');
 define('UPLOADS_URL', '/uploads');
 define('SITE_TIMEZONE', 'America/Chicago'); // Local capture timezone fallback when EXIF omits offset
 define('ALLOW_LOCAL_AUTO_ADMIN', true); // Can set auto-admin for local IPs (DEV Mode)
+define('ENABLE_COMMENTS', true); // Set to false to disable and hide commenting for all users
 
 // Load DB config (getDb()) from config/db.php or db.php
 if (file_exists(__DIR__ . '/config/db.php')) {
@@ -294,14 +295,15 @@ function ensureMetadataIsoColumn(PDO $pdo): bool {
 }
 
 // Insert or update METADATA for an image without creating duplicate rows
-function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIsoCol, ?string $metaId = null): string {
+function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIsoCol, ?string $metaId = null, bool $forceOverwrite = false): string {
     $chk = $pdo->prepare('SELECT meta_id FROM METADATA WHERE image_id = ? LIMIT 1');
     $chk->execute([$imageId]);
     $existingMetaId = $chk->fetchColumn();
     if ($existingMetaId !== false) {
-        $sql = 'UPDATE METADATA SET camera = COALESCE(?, camera), lens = COALESCE(?, lens), exposure = COALESCE(?, exposure), aperture = COALESCE(?, aperture), focal_length = COALESCE(?, focal_length), shutter_speed = COALESCE(?, shutter_speed), date_taken = COALESCE(?, date_taken)'
-             . ($hasIsoCol ? ', iso = COALESCE(?, iso)' : '')
-             . ' WHERE meta_id = ?';
+        $assign = static fn(string $col): string => $forceOverwrite ? "$col = ?" : "$col = COALESCE(?, $col)";
+        $cols = ['camera', 'lens', 'exposure', 'aperture', 'focal_length', 'shutter_speed', 'date_taken'];
+        if ($hasIsoCol) $cols[] = 'iso';
+        $sql = 'UPDATE METADATA SET ' . implode(', ', array_map($assign, $cols)) . ' WHERE meta_id = ?';
         $params = [$meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken']];
         if ($hasIsoCol) $params[] = $meta['iso'];
         $params[] = (string) $existingMetaId;
@@ -502,7 +504,7 @@ try {
     // GET /api/me (or /api/is-admin) — current session info
     if (($uri === '/api/me' || $uri === '/api/is-admin') && $method === 'GET') {
         $u = currentUser();
-        jsonResponse(['logged_in' => $u !== null, 'admin' => (bool) ($u['is_admin'] ?? false), 'is_admin' => (bool) ($u['is_admin'] ?? false), 'user' => $u]);
+        jsonResponse(['logged_in' => $u !== null, 'admin' => (bool) ($u['is_admin'] ?? false), 'is_admin' => (bool) ($u['is_admin'] ?? false), 'comments_enabled' => ENABLE_COMMENTS, 'user' => $u]);
     }
 
     // GET /api/collections — collections with category/album/image counts
@@ -537,7 +539,7 @@ try {
     if ($uri === '/api/db' && $method === 'GET') {
         ensureAlbumCoverColumn($pdo);
         $hasIsoCol   = ensureMetadataIsoColumn($pdo);
-        $hasComments = ensureCommentsTable($pdo);
+        $hasComments = ENABLE_COMMENTS ? ensureCommentsTable($pdo) : false;
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
         $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
@@ -573,7 +575,7 @@ try {
             $cover = !empty($alb['cover_url']) ? $alb['cover_url'] : ($ps[0]['url'] ?? null);
             $albums[] = ['id' => $aid, 'album_id' => $aid, 'name' => $alb['title'], 'title' => $alb['title'], 'category' => $alb['category_id'], 'category_id' => $alb['category_id'], 'location' => $alb['location'], 'sport' => $sport, 'date' => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null, 'event_date' => $alb['event_date'] !== null ? (int) $alb['event_date'] : null, 'tags' => $tagNames, 'cover' => $cover, 'photos' => $ps];
         }
-        jsonResponse(['collections' => $collections, 'categories' => $categories, 'albums' => $albums]);
+        jsonResponse(['collections' => $collections, 'categories' => $categories, 'albums' => $albums, 'comments_enabled' => ENABLE_COMMENTS]);
     }
 
     // GET /api/search — multi-table image search with filters and sorting
@@ -865,16 +867,18 @@ try {
 
     // GET /api/comments?image_id= — list comments for an image
     if ($uri === '/api/comments' && $method === 'GET') {
+        if (!ENABLE_COMMENTS) jsonResponse(['comments' => [], 'comments_enabled' => false]);
         $iid = trim((string) ($_GET['image_id'] ?? ''));
         if ($iid === '') jsonResponse(['error' => 'image_id required'], 400);
         if (!ensureCommentsTable($pdo)) jsonResponse(['comments' => []]);
         $st = $pdo->prepare('SELECT comment_id, image_id, author_name, body, created_at FROM IMAGE_COMMENT WHERE image_id = ? ORDER BY created_at DESC');
         $st->execute([$iid]);
-        jsonResponse(['comments' => $st->fetchAll()]);
+        jsonResponse(['comments' => $st->fetchAll(), 'comments_enabled' => true]);
     }
 
     // POST /api/comments — add a comment to an image
     if ($uri === '/api/comments' && $method === 'POST') {
+        if (!ENABLE_COMMENTS) jsonResponse(['error' => 'Comments are disabled'], 403);
         if (!ensureCommentsTable($pdo)) jsonResponse(['error' => 'Comments table unavailable'], 500);
         $b = getJsonBody();
         $iid  = trim((string) ($b['image_id'] ?? ''));
@@ -903,6 +907,7 @@ try {
     // DELETE /api/comments — admin removes a comment
     if ($uri === '/api/comments' && $method === 'DELETE') {
         requireAdmin();
+        if (!ENABLE_COMMENTS) jsonResponse(['error' => 'Comments are disabled'], 403);
         if (!ensureCommentsTable($pdo)) jsonResponse(['error' => 'Comments table unavailable'], 500);
         $b = getJsonBody();
         $cid = trim((string) ($b['id'] ?? $b['comment_id'] ?? $_GET['id'] ?? ''));
@@ -1091,14 +1096,23 @@ try {
         jsonResponse(['ok' => true, 'imported_count' => $cnt], 201);
     }
 
-    // POST /api/backfill-exif — admin extracts EXIF/IPTC for existing local images in MariaDB
+    // POST /api/backfill-exif — admin extracts EXIF/IPTC for existing local images (supports force overwrite across all albums)
     if ($uri === '/api/backfill-exif' && $method === 'POST') {
         requireAdmin();
         if (!function_exists('exif_read_data')) {
             jsonResponse(['error' => 'PHP exif extension is not enabled on this server'], 500);
         }
+        $b = getJsonBody();
+        $force   = !empty($b['force']);
+        $albumId = trim((string) ($b['album_id'] ?? ''));
         $hasIsoCol = ensureMetadataIsoColumn($pdo);
-        $rows = $pdo->query('SELECT image_id, file_path FROM IMAGE')->fetchAll();
+        if ($albumId !== '') {
+            $st = $pdo->prepare('SELECT image_id, file_path FROM IMAGE WHERE album_id = ?');
+            $st->execute([$albumId]);
+            $rows = $st->fetchAll();
+        } else {
+            $rows = $pdo->query('SELECT image_id, file_path FROM IMAGE')->fetchAll();
+        }
         $processed = 0; $updated = 0; $missing = 0;
         $pdo->beginTransaction();
         try {
@@ -1111,8 +1125,8 @@ try {
                 $processed++;
                 $meta = extractExif($localFile);
                 $hasAnyExif = $meta['camera'] || $meta['lens'] || $meta['aperture'] || $meta['focal_length'] || $meta['shutter_speed'] || $meta['iso'] || $meta['date_taken'];
-                if ($hasAnyExif) {
-                    upsertImageMetadata($pdo, (string) $row['image_id'], $meta, $hasIsoCol);
+                if ($force || $hasAnyExif) {
+                    upsertImageMetadata($pdo, (string) $row['image_id'], $meta, $hasIsoCol, null, $force);
                     $updated++;
                 }
                 foreach (extractIptcKeywords($localFile) as $kw) {
@@ -1126,6 +1140,7 @@ try {
         }
         jsonResponse([
             'ok' => true,
+            'force' => $force,
             'total_images' => count($rows),
             'processed_local' => $processed,
             'updated_with_exif' => $updated,

@@ -516,11 +516,12 @@
 <div class="admin-panel" id="adminPanel">
   <div class="admin-modal">
 
-    <!-- Panel header with title, EXIF backfill action, and close button -->
-    <div class="admin-modal-header">
+    <!-- Panel header with title, EXIF backfill actions, and close button -->
+    <div class="admin-modal-header" style="gap:0.75rem;flex-wrap:wrap;">
       <h2 class="admin-modal-title" id="adminTitle">Admin Panel</h2>
-      <div style="display:flex;align-items:center;gap:0.5rem;">
-        <button type="button" class="btn-sm btn-share" id="syncExifBtn" onclick="backfillExistingExif()" title="Extract EXIF metadata for all existing uploaded photos">↻ Sync EXIF</button>
+      <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <button type="button" class="btn-sm btn-share" id="syncExifBtn" onclick="backfillExistingExif(false)" title="Fill missing EXIF metadata across all albums">↻ Sync EXIF</button>
+        <button type="button" class="btn-sm btn-edit-album" id="forceExifBtn" onclick="backfillExistingExif(true)" title="Force re-extract and overwrite EXIF metadata on all albums">⚡ Force EXIF (All Albums)</button>
         <button class="admin-close" onclick="closeAdmin()">✕</button>
       </div>
     </div>

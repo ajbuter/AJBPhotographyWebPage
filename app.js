@@ -88,8 +88,19 @@ let pendingImportFiles = { json: null, csv: null };
 /** Which photo input tab is active: "upload" | "url" | "json" | "csv" | "lightroom" */
 let currentPhotoTab = 'upload';
 
+/** Set to false (or set ENABLE_COMMENTS = false in server.php) to hide commenting for all users */
+const ENABLE_COMMENTS = true;
+
+/** Server-synced comment toggle state (updated by /api/db and /api/is-admin) */
+let commentsEnabled = true;
+
 /** Whether the current visitor is on the local network (set during init) */
 let isAdmin = false;
+
+/** Returns true when commenting is enabled in both client and server config. */
+function isCommentsEnabled() {
+  return ENABLE_COMMENTS && commentsEnabled;
+}
 
 // -----------------------------------------------------------------------------
 // DATABASE — Server-synced persistence via REST API
@@ -156,6 +167,7 @@ function saveLikedPhotoSet(set) {
 async function loadDb() {
   const res = await fetch('/api/db');
   db = await res.json();
+  if (typeof db.comments_enabled === 'boolean') commentsEnabled = db.comments_enabled;
   console.log('[db] Loaded:', db);
 }
 
@@ -468,7 +480,8 @@ function renderPhotosGrid(album) {
   // Build ordered arrays for lightbox navigation
   lightboxPhotos = photos;
   lightboxImages = photos.map(p => p.url);
-  const likedSet = getLikedPhotoSet();
+  const likedSet     = getLikedPhotoSet();
+  const showComments = isCommentsEnabled();
 
   // Render photo tiles — clicking opens the lightbox at that index
   grid.innerHTML = photos.map((p, i) => {
@@ -476,6 +489,9 @@ function renderPhotosGrid(album) {
     const likes = p.like_count || 0;
     const dls   = p.dl_count || 0;
     const cmts  = p.comment_count || 0;
+    const rightStats = [];
+    if (isAdmin)      rightStats.push(`<span id="tile-dl-count-${p.id}" title="Downloads">↓ ${dls}</span>`);
+    if (showComments) rightStats.push(`<span id="tile-cmt-count-${p.id}" title="Comments">💬 ${cmts}</span>`);
     return `
     <div class="photo-item" onclick="openLightbox(${i})">
       <img src="${getThumbUrl(p.url)}" alt="${escapeHtml(p.file_name || `Photo ${i + 1}`)}" loading="lazy">
@@ -490,10 +506,7 @@ function renderPhotosGrid(album) {
             <span id="tile-like-count-${p.id}">${likes}</span>
           </button>
         </span>
-        <span class="photo-stat-group">
-          <span id="tile-dl-count-${p.id}" title="Downloads">↓ ${dls}</span>
-          <span id="tile-cmt-count-${p.id}" title="Comments">💬 ${cmts}</span>
-        </span>
+        ${rightStats.length ? `<span class="photo-stat-group">${rightStats.join('')}</span>` : ''}
       </div>
     </div>`;
   }).join('');
@@ -516,7 +529,8 @@ function openLightbox(index) {
 }
 
 /**
- * Formats EXIF metadata chips for display inside the lightbox.
+ * Formats EXIF metadata into a single unified field inside the lightbox.
+ * (Excludes date_taken display while preserving it in DB for sorting.)
  * @param {Object} meta - Metadata object from photo.metadata
  */
 function renderLightboxExif(meta) {
@@ -527,33 +541,28 @@ function renderLightboxExif(meta) {
     return;
   }
 
-  const pills = [];
-  if (meta.camera)        pills.push(`📷 ${escapeHtml(meta.camera)}`);
-  if (meta.lens)          pills.push(`🔭 ${escapeHtml(meta.lens)}`);
-  if (meta.focal_length)  pills.push(`${meta.focal_length}mm`);
-  if (meta.aperture)      pills.push(escapeHtml(meta.aperture));
-  if (meta.shutter_speed) pills.push(escapeHtml(meta.shutter_speed));
-  if (meta.iso)           pills.push(`ISO ${meta.iso}`);
-  if (meta.exposure)      pills.push(escapeHtml(meta.exposure));
-  if (meta.date_taken) {
-    const dt = new Date(meta.date_taken * 1000).toLocaleString('en-US', {
-      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
-    });
-    pills.push(`🕒 ${escapeHtml(dt)}`);
-  }
+  const parts = [];
+  if (meta.camera)        parts.push(`📷 ${escapeHtml(meta.camera)}`);
+  if (meta.lens)          parts.push(`🔭 ${escapeHtml(meta.lens)}`);
+  if (meta.focal_length)  parts.push(`${meta.focal_length}mm`);
+  if (meta.aperture)      parts.push(escapeHtml(meta.aperture));
+  if (meta.shutter_speed) parts.push(escapeHtml(meta.shutter_speed));
+  if (meta.iso)           parts.push(`ISO ${meta.iso}`);
+  if (meta.exposure)      parts.push(escapeHtml(meta.exposure));
 
-  el.innerHTML = pills.length
-    ? pills.map(txt => `<span class="lightbox-exif-pill">${txt}</span>`).join('')
+  el.innerHTML = parts.length
+    ? `<span class="lightbox-exif-field">${parts.join(' · ')}</span>`
     : '<span class="lightbox-exif-empty">No EXIF data available</span>';
 }
 
 /** Syncs tile and lightbox counters for a photo object. */
 function syncPhotoStatBadges(photo) {
   if (!photo) return;
-  const liked = getLikedPhotoSet().has(photo.id);
-  const likes = photo.like_count || 0;
-  const dls   = photo.dl_count || 0;
-  const cmts  = photo.comment_count || 0;
+  const liked        = getLikedPhotoSet().has(photo.id);
+  const likes        = photo.like_count || 0;
+  const dls          = photo.dl_count || 0;
+  const cmts         = photo.comment_count || 0;
+  const showComments = isCommentsEnabled();
 
   const tileLikeBtn = document.getElementById(`tile-like-${photo.id}`);
   if (tileLikeBtn) {
@@ -575,8 +584,18 @@ function syncPhotoStatBadges(photo) {
     if (lbLikeIcon) lbLikeIcon.textContent = liked ? '♥' : '♡';
     const lbLikeCnt = document.getElementById('lightboxLikeCount');
     if (lbLikeCnt) lbLikeCnt.textContent = likes;
+
     const lbDlCnt = document.getElementById('lightboxDlCount');
-    if (lbDlCnt) lbDlCnt.textContent = dls;
+    if (lbDlCnt) {
+      lbDlCnt.style.display = isAdmin ? '' : 'none';
+      lbDlCnt.textContent   = dls;
+    }
+
+    const lbCmtToggle = document.getElementById('lightboxCommentToggle');
+    if (lbCmtToggle) lbCmtToggle.style.display = showComments ? '' : 'none';
+    const lbCmtPanel = document.getElementById('lightboxCommentsPanel');
+    if (lbCmtPanel && !showComments) lbCmtPanel.classList.remove('open');
+
     const lbCmtCnt = document.getElementById('lightboxCommentCount');
     if (lbCmtCnt) lbCmtCnt.textContent = cmts;
     const panelCnt = document.getElementById('lightboxCommentsPanelCount');
@@ -601,7 +620,7 @@ function updateLightbox() {
   renderLightboxExif(photo?.metadata);
   syncPhotoStatBadges(photo);
 
-  if (document.getElementById('lightboxCommentsPanel')?.classList.contains('open') && photo) {
+  if (isCommentsEnabled() && document.getElementById('lightboxCommentsPanel')?.classList.contains('open') && photo) {
     loadPhotoComments(photo.id);
   }
 }
@@ -686,6 +705,7 @@ async function trackPhotoDownload() {
 function toggleLightboxComments(forceState) {
   const panel = document.getElementById('lightboxCommentsPanel');
   if (!panel) return;
+  if (!isCommentsEnabled()) { panel.classList.remove('open'); return; }
   const open = typeof forceState === 'boolean' ? forceState : !panel.classList.contains('open');
   panel.classList.toggle('open', open);
   const photo = lightboxPhotos[lightboxIndex];
@@ -694,6 +714,7 @@ function toggleLightboxComments(forceState) {
 
 /** Fetches and renders comments for the given photo ID. */
 async function loadPhotoComments(photoId) {
+  if (!isCommentsEnabled()) return;
   const list = document.getElementById('lightboxCommentsList');
   if (!list) return;
   list.innerHTML = '<p class="lightbox-comment-empty">Loading comments…</p>';
@@ -738,6 +759,7 @@ async function loadPhotoComments(photoId) {
 /** Submits a new comment for the currently open lightbox photo. */
 async function submitLightboxComment(e) {
   e.preventDefault();
+  if (!isCommentsEnabled()) return;
   const photo = lightboxPhotos[lightboxIndex];
   if (!photo) return;
 
@@ -893,21 +915,31 @@ function toggleSportGroup() {
   document.getElementById('sportTypeGroup').style.display = cat === 'sports' ? 'block' : 'none';
 }
 
-/** Re-extracts EXIF/IPTC metadata for all existing uploaded photos on the server. */
-async function backfillExistingExif() {
-  const btn = document.getElementById('syncExifBtn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+/** Re-extracts EXIF/IPTC metadata for all existing uploaded photos across all albums. */
+async function backfillExistingExif(force = false) {
+  if (force && !confirm('Force re-extract and overwrite EXIF metadata for ALL photos across ALL albums?')) return;
+  const syncBtn  = document.getElementById('syncExifBtn');
+  const forceBtn = document.getElementById('forceExifBtn');
+  if (syncBtn)  syncBtn.disabled  = true;
+  if (forceBtn) forceBtn.disabled = true;
+  if (force && forceBtn) forceBtn.textContent = 'Forcing…';
+  else if (syncBtn)      syncBtn.textContent  = 'Syncing…';
   try {
-    const res  = await fetch('/api/backfill-exif', { method: 'POST' });
+    const res  = await fetch('/api/backfill-exif', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force })
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { showToast(data.error || 'EXIF sync failed.'); return; }
 
     await loadDb();
     if (currentAlbumId) renderAlbumPage();
     if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
-    showToast(`EXIF synced for ${data.updated_with_exif ?? 0} of ${data.processed_local ?? 0} local photos!`);
+    showToast(`${force ? 'Force-updated' : 'Synced'} EXIF for ${data.updated_with_exif ?? 0} of ${data.processed_local ?? 0} local photos!`);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '↻ Sync EXIF'; }
+    if (syncBtn)  { syncBtn.disabled  = false; syncBtn.textContent  = '↻ Sync EXIF'; }
+    if (forceBtn) { forceBtn.disabled = false; forceBtn.textContent = '⚡ Force EXIF (All Albums)'; }
   }
 }
 
@@ -1561,9 +1593,10 @@ document.addEventListener('error', function(e) {
   // Step 1 — Hydrate db from server before rendering anything
   await loadDb();
 
-  // Step 2 — Ask server if this visitor is on the local network
-  const { admin } = await fetch('/api/is-admin').then(r => r.json());
-  isAdmin = admin;
+  // Step 2 — Ask server if this visitor is on the local network & sync comment toggle
+  const auth = await fetch('/api/is-admin').then(r => r.json());
+  isAdmin = !!auth.admin;
+  if (typeof auth.comments_enabled === 'boolean') commentsEnabled = auth.comments_enabled;
 
   if (!admin) {
     // External visitor — hide static admin controls present at page load
