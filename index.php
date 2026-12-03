@@ -516,10 +516,13 @@
 <div class="admin-panel" id="adminPanel">
   <div class="admin-modal">
 
-    <!-- Panel header with title and close button -->
+    <!-- Panel header with title, EXIF backfill action, and close button -->
     <div class="admin-modal-header">
       <h2 class="admin-modal-title" id="adminTitle">Admin Panel</h2>
-      <button class="admin-close" onclick="closeAdmin()">✕</button>
+      <div style="display:flex;align-items:center;gap:0.5rem;">
+        <button type="button" class="btn-sm btn-share" id="syncExifBtn" onclick="backfillExistingExif()" title="Extract EXIF metadata for all existing uploaded photos">↻ Sync EXIF</button>
+        <button class="admin-close" onclick="closeAdmin()">✕</button>
+      </div>
     </div>
 
     <div class="admin-body">

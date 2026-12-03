@@ -417,23 +417,24 @@ function changeAlbumSort(sortKey) {
  */
 function sortAlbumPhotos(photos, sortKey = 'date_taken_asc') {
   const takenTs = p => p.metadata?.date_taken ?? p.upload_date ?? 0;
+  const cmpName = (a, b) => (a.file_name || '').localeCompare(b.file_name || '', undefined, { numeric: true, sensitivity: 'base' });
   return [...photos].sort((a, b) => {
     switch (sortKey) {
       case 'date_taken_desc':
-        return (takenTs(b) - takenTs(a)) || ((b.upload_date || 0) - (a.upload_date || 0));
+        return (takenTs(b) - takenTs(a)) || ((b.upload_date || 0) - (a.upload_date || 0)) || cmpName(b, a);
       case 'upload_date_desc':
-        return (b.upload_date || 0) - (a.upload_date || 0);
+        return ((b.upload_date || 0) - (a.upload_date || 0)) || cmpName(b, a);
       case 'upload_date_asc':
-        return (a.upload_date || 0) - (b.upload_date || 0);
+        return ((a.upload_date || 0) - (b.upload_date || 0)) || cmpName(a, b);
       case 'likes_desc':
-        return ((b.like_count || 0) - (a.like_count || 0)) || (takenTs(a) - takenTs(b));
+        return ((b.like_count || 0) - (a.like_count || 0)) || (takenTs(a) - takenTs(b)) || cmpName(a, b);
       case 'downloads_desc':
-        return ((b.dl_count || 0) - (a.dl_count || 0)) || (takenTs(a) - takenTs(b));
+        return ((b.dl_count || 0) - (a.dl_count || 0)) || (takenTs(a) - takenTs(b)) || cmpName(a, b);
       case 'name_asc':
-        return (a.file_name || '').localeCompare(b.file_name || '');
+        return cmpName(a, b);
       case 'date_taken_asc':
       default:
-        return (takenTs(a) - takenTs(b)) || ((a.upload_date || 0) - (b.upload_date || 0));
+        return (takenTs(a) - takenTs(b)) || ((a.upload_date || 0) - (b.upload_date || 0)) || cmpName(a, b);
     }
   });
 }
@@ -532,6 +533,7 @@ function renderLightboxExif(meta) {
   if (meta.focal_length)  pills.push(`${meta.focal_length}mm`);
   if (meta.aperture)      pills.push(escapeHtml(meta.aperture));
   if (meta.shutter_speed) pills.push(escapeHtml(meta.shutter_speed));
+  if (meta.iso)           pills.push(`ISO ${meta.iso}`);
   if (meta.exposure)      pills.push(escapeHtml(meta.exposure));
   if (meta.date_taken) {
     const dt = new Date(meta.date_taken * 1000).toLocaleString('en-US', {
@@ -889,6 +891,24 @@ document.getElementById('albumCategory').addEventListener('change', toggleSportG
 function toggleSportGroup() {
   const cat = document.getElementById('albumCategory').value;
   document.getElementById('sportTypeGroup').style.display = cat === 'sports' ? 'block' : 'none';
+}
+
+/** Re-extracts EXIF/IPTC metadata for all existing uploaded photos on the server. */
+async function backfillExistingExif() {
+  const btn = document.getElementById('syncExifBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+  try {
+    const res  = await fetch('/api/backfill-exif', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(data.error || 'EXIF sync failed.'); return; }
+
+    await loadDb();
+    if (currentAlbumId) renderAlbumPage();
+    if (document.getElementById('categoryPage').classList.contains('active')) renderAlbumsGrid();
+    showToast(`EXIF synced for ${data.updated_with_exif ?? 0} of ${data.processed_local ?? 0} local photos!`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Sync EXIF'; }
+  }
 }
 
 /**

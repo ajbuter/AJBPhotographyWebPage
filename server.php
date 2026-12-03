@@ -27,6 +27,7 @@ declare(strict_types=1);
 define('UPLOADS_DIR', __DIR__ . '/uploads');
 define('THUMBS_DIR',  __DIR__ . '/thumbs');
 define('UPLOADS_URL', '/uploads');
+define('SITE_TIMEZONE', 'America/Chicago'); // Local capture timezone fallback when EXIF omits offset
 define('ALLOW_LOCAL_AUTO_ADMIN', true); // Can set auto-admin for local IPs (DEV Mode)
 
 // Load DB config (getDb()) from config/db.php or db.php
@@ -130,11 +131,11 @@ function parseFraction(mixed $v): ?float {
     return null;
 }
 
-// Read EXIF from file, then apply manual overrides
+// Read EXIF from file (Sony/Lightroom Classic JPEG), then apply manual overrides
 function extractExif(string $filePath, array $overrides = []): array {
     $meta = [
         'camera' => null, 'lens' => null, 'exposure' => null,
-        'aperture' => null, 'focal_length' => null, 'shutter_speed' => null, 'date_taken' => null,
+        'aperture' => null, 'focal_length' => null, 'shutter_speed' => null, 'date_taken' => null, 'iso' => null,
     ];
     if (function_exists('exif_read_data') && is_file($filePath)) {
         $exif = @exif_read_data($filePath, 'EXIF,IFD0', true);
@@ -159,7 +160,7 @@ function extractExif(string $filePath, array $overrides = []): array {
             // Aperture (f-number)
             if (isset($ex['FNumber'])) {
                 $f = parseFraction($ex['FNumber']);
-                if ($f !== null && $f > 0) $meta['aperture'] = 'f/' . round($f, 1);
+                if ($f !== null && $f > 0) $meta['aperture'] = 'f/' . rtrim(rtrim(number_format($f, 1, '.', ''), '0'), '.');
             }
             // Focal length (mm)
             if (isset($ex['FocalLength'])) {
@@ -178,23 +179,47 @@ function extractExif(string $filePath, array $overrides = []): array {
                     $meta['shutter_speed'] = $rawExp;
                 }
             }
+            // ISO sensitivity
+            $isoRaw = $ex['ISOSpeedRatings'] ?? $ex['PhotographicSensitivity'] ?? null;
+            if (is_array($isoRaw)) $isoRaw = reset($isoRaw);
+            if (is_numeric($isoRaw) && (int) $isoRaw > 0) $meta['iso'] = (int) $isoRaw;
 
-            // Date taken -> UNIX timestamp
+            // Date taken -> UNIX timestamp (honors OffsetTimeOriginal, else SITE_TIMEZONE)
             $dtRaw = $ex['DateTimeOriginal'] ?? $ifd0['DateTime'] ?? null;
             if (is_string($dtRaw) && $dtRaw !== '') {
-                $norm = preg_replace('/^(\d{4}):(\d{2}):(\d{2})/', '$1-$2-$3', $dtRaw);
-                $ts = strtotime((string) $norm);
-                if ($ts !== false) $meta['date_taken'] = $ts;
+                $norm = preg_replace('/^(\d{4}):(\d{2}):(\d{2})/', '$1-$2-$3', trim($dtRaw));
+                $off  = trim((string) ($ex['OffsetTimeOriginal'] ?? $ex['UndefinedTag:0x9011'] ?? ''));
+                try {
+                    $tz = ($off !== '' && preg_match('/^[+-]\d{2}:\d{2}$/', $off))
+                        ? new DateTimeZone($off)
+                        : new DateTimeZone(SITE_TIMEZONE);
+                    $meta['date_taken'] = (new DateTimeImmutable((string) $norm, $tz))->getTimestamp();
+                } catch (Throwable $e) {
+                    $ts = strtotime((string) $norm);
+                    if ($ts !== false) $meta['date_taken'] = $ts;
+                }
             }
         }
     }
-    // Manual overrides from upload form
+    // Manual overrides from upload/import
     foreach (['camera', 'lens', 'exposure', 'aperture', 'shutter_speed'] as $k) {
         if (!empty($overrides[$k])) $meta[$k] = trim((string) $overrides[$k]);
     }
     if (!empty($overrides['focal_length'])) $meta['focal_length'] = (int) $overrides['focal_length'];
-    if (!empty($overrides['date_taken']))   $meta['date_taken'] = parseTs($overrides['date_taken']);
+    if (!empty($overrides['iso']))          $meta['iso']          = (int) $overrides['iso'];
+    if (!empty($overrides['date_taken']))   $meta['date_taken']   = parseTs($overrides['date_taken']);
     return $meta;
+}
+
+// Extract IPTC keywords (Lightroom Classic exported keywords in 2#025)
+function extractIptcKeywords(string $filePath): array {
+    if (!function_exists('iptcparse') || !is_file($filePath)) return [];
+    $info = [];
+    @getimagesize($filePath, $info);
+    if (empty($info['APP13'])) return [];
+    $iptc = @iptcparse($info['APP13']);
+    if (!is_array($iptc) || empty($iptc['2#025'])) return [];
+    return array_values(array_unique(array_filter(array_map('trim', (array) $iptc['2#025']), static fn($s) => $s !== '')));
 }
 
 // Find a tag by name/value, or create it
@@ -252,6 +277,44 @@ function ensureAlbumCoverColumn(PDO $pdo): bool {
     } catch (Throwable $e) {
         return $hasCol = false;
     }
+}
+
+// Ensure METADATA has an iso column (call outside transactions; DDL auto-commits in MariaDB)
+function ensureMetadataIsoColumn(PDO $pdo): bool {
+    static $hasCol = null;
+    if ($hasCol !== null) return $hasCol;
+    try {
+        $st = $pdo->query("SHOW COLUMNS FROM METADATA LIKE 'iso'");
+        if ($st && $st->fetch()) return $hasCol = true;
+        $pdo->exec('ALTER TABLE METADATA ADD COLUMN iso INT NULL DEFAULT NULL');
+        return $hasCol = true;
+    } catch (Throwable $e) {
+        return $hasCol = false;
+    }
+}
+
+// Insert or update METADATA for an image without creating duplicate rows
+function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIsoCol, ?string $metaId = null): string {
+    $chk = $pdo->prepare('SELECT meta_id FROM METADATA WHERE image_id = ? LIMIT 1');
+    $chk->execute([$imageId]);
+    $existingMetaId = $chk->fetchColumn();
+    if ($existingMetaId !== false) {
+        $sql = 'UPDATE METADATA SET camera = COALESCE(?, camera), lens = COALESCE(?, lens), exposure = COALESCE(?, exposure), aperture = COALESCE(?, aperture), focal_length = COALESCE(?, focal_length), shutter_speed = COALESCE(?, shutter_speed), date_taken = COALESCE(?, date_taken)'
+             . ($hasIsoCol ? ', iso = COALESCE(?, iso)' : '')
+             . ' WHERE meta_id = ?';
+        $params = [$meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken']];
+        if ($hasIsoCol) $params[] = $meta['iso'];
+        $params[] = (string) $existingMetaId;
+        $pdo->prepare($sql)->execute($params);
+        return (string) $existingMetaId;
+    }
+    $mid = $metaId ?: genId('meta');
+    $cols = 'image_id, meta_id, camera, lens, exposure, aperture, focal_length, shutter_speed, date_taken' . ($hasIsoCol ? ', iso' : '');
+    $phs  = '?, ?, ?, ?, ?, ?, ?, ?, ?' . ($hasIsoCol ? ', ?' : '');
+    $params = [$imageId, $mid, $meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken']];
+    if ($hasIsoCol) $params[] = $meta['iso'];
+    $pdo->prepare("INSERT INTO METADATA ($cols) VALUES ($phs)")->execute($params);
+    return $mid;
 }
 
 // Ensure IMAGE_COMMENT table exists for per-photo visitor comments (call outside transactions)
@@ -473,11 +536,13 @@ try {
     // GET /api/db — full nested dump for the GUI (albums > photos > metadata/tags) 
     if ($uri === '/api/db' && $method === 'GET') {
         ensureAlbumCoverColumn($pdo);
+        $hasIsoCol   = ensureMetadataIsoColumn($pdo);
         $hasComments = ensureCommentsTable($pdo);
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
         $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
-        $imagesRaw   = attachImageTags($pdo, $pdo->query('SELECT i.*, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken FROM IMAGE i LEFT JOIN METADATA m ON m.image_id = i.image_id ORDER BY i.upload_date ASC')->fetchAll());
+        $isoSel      = $hasIsoCol ? ', m.iso' : '';
+        $imagesRaw   = attachImageTags($pdo, $pdo->query("SELECT i.*, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken$isoSel FROM IMAGE i LEFT JOIN METADATA m ON m.image_id = i.image_id ORDER BY i.upload_date ASC")->fetchAll());
         $commentCounts = [];
         if ($hasComments) {
             foreach ($pdo->query('SELECT image_id, COUNT(*) AS cnt FROM IMAGE_COMMENT GROUP BY image_id')->fetchAll() as $cr) {
@@ -494,7 +559,7 @@ try {
                 'like_count' => (int) $img['like_count'], 'dl_count' => (int) $img['dl_count'],
                 'comment_count' => $commentCounts[$img['image_id']] ?? 0,
                 'tags' => $img['tags'],
-                'metadata' => ['meta_id' => $img['meta_id'], 'camera' => $img['camera'], 'lens' => $img['lens'], 'exposure' => $img['exposure'], 'aperture' => $img['aperture'], 'focal_length' => $img['focal_length'] !== null ? (int) $img['focal_length'] : null, 'shutter_speed' => $img['shutter_speed'], 'date_taken' => $img['date_taken'] !== null ? (int) $img['date_taken'] : null],
+                'metadata' => ['meta_id' => $img['meta_id'], 'camera' => $img['camera'], 'lens' => $img['lens'], 'exposure' => $img['exposure'], 'aperture' => $img['aperture'], 'focal_length' => $img['focal_length'] !== null ? (int) $img['focal_length'] : null, 'shutter_speed' => $img['shutter_speed'], 'date_taken' => $img['date_taken'] !== null ? (int) $img['date_taken'] : null, 'iso' => isset($img['iso']) && $img['iso'] !== null ? (int) $img['iso'] : null],
             ];
         }
         // Build album objects with sport, date, cover, and photos
@@ -538,7 +603,8 @@ try {
             'tag_value' => ($dir === 'ASC' ? 'MIN(t.tag_value)' : 'MAX(t.tag_value)'),
             default => 'm.date_taken',
         };
-        $sql = 'SELECT i.*, alb.title AS album_title, alb.location, alb.event_date, cat.category_id, cat.name AS category_name, col.collection_id, col.name AS collection_name, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN Image_Tag it ON it.image_id = i.image_id LEFT JOIN TAG t ON t.tag_id = it.tag_id LEFT JOIN Album_Tag atg ON atg.album_id = alb.album_id LEFT JOIN TAG at_t ON at_t.tag_id = atg.tag_id';
+        $isoSel = ensureMetadataIsoColumn($pdo) ? ', m.iso' : '';
+        $sql = "SELECT i.*, alb.title AS album_title, alb.location, alb.event_date, cat.category_id, cat.name AS category_name, col.collection_id, col.name AS collection_name, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken$isoSel FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN Image_Tag it ON it.image_id = i.image_id LEFT JOIN TAG t ON t.tag_id = it.tag_id LEFT JOIN Album_Tag atg ON atg.album_id = alb.album_id LEFT JOIN TAG at_t ON at_t.tag_id = atg.tag_id";
         if ($w) $sql .= ' WHERE ' . implode(' AND ', $w);
         $sql .= " GROUP BY i.image_id ORDER BY $orderExpr $dir";
         $st = $pdo->prepare($sql); $st->execute($params);
@@ -550,7 +616,8 @@ try {
     if ($uri === '/api/image' && $method === 'GET') {
         $id = trim((string) ($_GET['id'] ?? ''));
         if ($id === '') jsonResponse(['error' => 'id required'], 400);
-        $st = $pdo->prepare('SELECT i.*, u.username AS uploaded_by, alb.title AS album_title, alb.location, alb.event_date, cat.category_id, cat.name AS category_name, col.collection_id, col.name AS collection_name, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN `USER` u ON u.user_id = i.user_id WHERE i.image_id = ?');
+        $isoSel = ensureMetadataIsoColumn($pdo) ? ', m.iso' : '';
+        $st = $pdo->prepare("SELECT i.*, u.username AS uploaded_by, alb.title AS album_title, alb.location, alb.event_date, cat.category_id, cat.name AS category_name, col.collection_id, col.name AS collection_name, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken$isoSel FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN `USER` u ON u.user_id = i.user_id WHERE i.image_id = ?");
         $st->execute([$id]);
         $r = $st->fetch();
         if (!$r) jsonResponse(['error' => 'Image not found'], 404);
@@ -570,11 +637,12 @@ try {
             }
         } else { $files[] = $field; }
         $albumId = trim((string) ($_POST['album_id'] ?? ''));
+        $hasIsoCol = ensureMetadataIsoColumn($pdo);
         $urls = []; $created = []; $uploaded = []; $saved = []; // $saved tracks files for cleanup
         $pdo->beginTransaction();
         try {
-            $insImg  = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)');
-            $insMeta = $pdo->prepare('INSERT INTO METADATA (image_id, meta_id, camera, lens, exposure, aperture, focal_length, shutter_speed, date_taken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+            $insImg = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)');
+            $linkT  = $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)');
             foreach ($files as $f) {
                 if (($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) throw new RuntimeException('Upload error');
                 // Clean up filename and prefix with timestamp to avoid it being ugly
@@ -594,9 +662,12 @@ try {
                 $uploaded[] = ['file_name' => $safe, 'file_path' => $url, 'file_type' => $mime, 'file_size' => $sz, 'metadata' => $meta];
                 // Only create DB rows if an album was given
                 if ($albumId !== '') {
-                    $imgId = genId('img'); $metaId = genId('meta'); $now = time();
+                    $imgId = genId('img'); $now = time();
                     $insImg->execute([$imgId, $safe, $url, $mime, $sz, $now, $albumId, $admin['user_id']]);
-                    $insMeta->execute([$imgId, $metaId, $meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken'] ?? $now]);
+                    $metaId = upsertImageMetadata($pdo, $imgId, $meta, $hasIsoCol);
+                    foreach (extractIptcKeywords($dest) as $kw) {
+                        $linkT->execute([$imgId, getOrCreateTag($pdo, 'keyword', $kw)]);
+                    }
                     $created[] = ['image_id' => $imgId, 'meta_id' => $metaId, 'file_path' => $url, 'metadata' => $meta];
                 }
             }
@@ -653,6 +724,7 @@ try {
         $id  = trim((string) ($b['id'] ?? ''));
         $flds = is_array($b['fields'] ?? null) ? $b['fields'] : [];
         $hasCoverCol = ($ent === 'album') ? ensureAlbumCoverColumn($pdo) : false;
+        $hasIsoCol   = ($ent === 'metadata') ? ensureMetadataIsoColumn($pdo) : false;
         // Accept "cover" as an alias for "cover_url" when editing an album
         if ($ent === 'album' && array_key_exists('cover', $flds) && !array_key_exists('cover_url', $flds)) {
             $flds['cover_url'] = $flds['cover'];
@@ -660,10 +732,12 @@ try {
         // entity => [table, primary key, editable columns]
         $albumCols = ['title', 'location', 'event_date', 'category_id'];
         if ($hasCoverCol) $albumCols[] = 'cover_url';
+        $metaCols = ['camera', 'lens', 'exposure', 'aperture', 'focal_length', 'shutter_speed', 'date_taken'];
+        if ($hasIsoCol) $metaCols[] = 'iso';
         $map = [
             'album'    => ['ALBUM', 'album_id', $albumCols],
             'image'    => ['IMAGE', 'image_id', ['file_name', 'file_path', 'file_type', 'file_size', 'album_id']],
-            'metadata' => ['METADATA', 'image_id', ['camera', 'lens', 'exposure', 'aperture', 'focal_length', 'shutter_speed', 'date_taken']],
+            'metadata' => ['METADATA', 'image_id', $metaCols],
             'tag'      => ['TAG', 'tag_id', ['tag_name', 'tag_value']],
         ];
         if (!isset($map[$ent]) || $id === '' || !$flds) jsonResponse(['error' => 'Invalid edit payload'], 400);
@@ -676,7 +750,7 @@ try {
         foreach ($flds as $k => $v) {
             if (!in_array($k, $allowed, true)) continue;
             if (in_array($k, ['event_date', 'date_taken'], true)) $v = parseTs($v);
-            elseif (in_array($k, ['file_size', 'focal_length'], true) && $v !== null && $v !== '') $v = (int) $v;
+            elseif (in_array($k, ['file_size', 'focal_length', 'iso'], true) && $v !== null && $v !== '') $v = (int) $v;
             elseif ($k === 'cover_url') {
                 $v = is_string($v) ? trim($v) : '';
                 $v = $v !== '' ? $v : null;
@@ -884,7 +958,9 @@ try {
     // GET /api/export — dump image records as CSV or JSON (optional filter)
     if ($uri === '/api/export' && $method === 'GET') {
         $fmt = strtolower((string) ($_GET['format'] ?? 'json'));
-        $sql = 'SELECT col.collection_id, col.name AS collection_name, cat.category_id, cat.name AS category_name, alb.album_id, alb.title AS album_title, alb.location, alb.event_date, i.image_id, i.file_name, i.file_path, i.file_type, i.file_size, i.upload_date, i.like_count, i.dl_count, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken, GROUP_CONCAT(DISTINCT CONCAT(t.tag_name, ":", t.tag_value) SEPARATOR "; ") AS tags FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN Image_Tag it ON it.image_id = i.image_id LEFT JOIN TAG t ON t.tag_id = it.tag_id';
+        $isoSel = ensureMetadataIsoColumn($pdo) ? ', m.iso' : '';
+        $sql = "SELECT col.collection_id, col.name AS collection_name, cat.category_id, cat.name AS category_name, alb.album_id, alb.title AS album_title, alb.location, alb.event_date, i.image_id, i.file_name, i.file_path, i.file_type, i.file_size, i.upload_date, i.like_count, i.dl_count, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.iso_placeholder, m.date_taken, GROUP_CONCAT(DISTINCT CONCAT(t.tag_name, \":\", t.tag_value) SEPARATOR \"; \") AS tags FROM IMAGE i JOIN ALBUM alb ON alb.album_id = i.album_id JOIN CATEGORY cat ON cat.category_id = alb.category_id JOIN COLLECTION col ON col.collection_id = cat.collection_id LEFT JOIN METADATA m ON m.image_id = i.image_id LEFT JOIN Image_Tag it ON it.image_id = i.image_id LEFT JOIN TAG t ON t.tag_id = it.tag_id";
+        $sql = str_replace(', m.iso_placeholder', $isoSel, $sql);
         $params = [];
         if (!empty($_GET['album_id'])) { $sql .= ' WHERE alb.album_id = ?'; $params[] = $_GET['album_id']; }
         $sql .= ' GROUP BY i.image_id';
@@ -943,15 +1019,15 @@ try {
             $records = is_array($b['records'] ?? null) ? $b['records'] : $b;
         }
         if (!$records || !is_array($records)) jsonResponse(['error' => 'No import records'], 400);
+        $hasIsoCol = ensureMetadataIsoColumn($pdo);
         $cnt = 0; $now = time();
         // import
         $pdo->beginTransaction();
         try {
             // Upserts so re-importing the same IDs updates without clobbering existing album titles
-            $upAlb  = $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE title = IF(?, VALUES(title), title), location = COALESCE(VALUES(location), location)');
-            $upImg  = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE file_name = VALUES(file_name), file_path = VALUES(file_path)');
-            $upMeta = $pdo->prepare('INSERT INTO METADATA (image_id, meta_id, camera, lens, exposure, aperture, focal_length, shutter_speed, date_taken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE camera = COALESCE(VALUES(camera), camera), lens = COALESCE(VALUES(lens), lens), exposure = COALESCE(VALUES(exposure), exposure), aperture = COALESCE(VALUES(aperture), aperture), focal_length = COALESCE(VALUES(focal_length), focal_length), shutter_speed = COALESCE(VALUES(shutter_speed), shutter_speed), date_taken = COALESCE(VALUES(date_taken), date_taken)');
-            $linkT  = $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)');
+            $upAlb = $pdo->prepare('INSERT INTO ALBUM (album_id, title, location, event_date, category_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE title = IF(?, VALUES(title), title), location = COALESCE(VALUES(location), location)');
+            $upImg = $pdo->prepare('INSERT INTO IMAGE (image_id, file_name, file_path, file_type, file_size, upload_date, like_count, dl_count, album_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE file_name = VALUES(file_name), file_path = VALUES(file_path)');
+            $linkT = $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)');
             foreach ($records as $rec) {
                 if (is_string($rec)) $rec = ['file_path' => $rec];
                 if (!is_array($rec)) continue;
@@ -974,6 +1050,7 @@ try {
                     'aperture'      => $rec['aperture'] ?? null,
                     'focal_length'  => $rec['focal_length'] ?? null,
                     'shutter_speed' => $rec['shutter_speed'] ?? null,
+                    'iso'           => $rec['iso'] ?? null,
                     'date_taken'    => $rec['date_taken'] ?? null,
                 ], static fn($v) => $v !== null && $v !== '');
                 $meta = $localFile ? extractExif($localFile, $exifOverrides) : [
@@ -983,6 +1060,7 @@ try {
                     'aperture'      => $exifOverrides['aperture'] ?? null,
                     'focal_length'  => isset($exifOverrides['focal_length']) ? (int) $exifOverrides['focal_length'] : null,
                     'shutter_speed' => $exifOverrides['shutter_speed'] ?? null,
+                    'iso'           => isset($exifOverrides['iso']) ? (int) $exifOverrides['iso'] : null,
                     'date_taken'    => isset($exifOverrides['date_taken']) ? parseTs($exifOverrides['date_taken']) : null,
                 ];
                 $sz   = ($rec['file_size'] ?? '') !== '' ? max(1, (int) $rec['file_size']) : ($localFile ? max(1, (int) filesize($localFile)) : 100000);
@@ -993,7 +1071,12 @@ try {
                 // Upsert album, image, then metadata
                 $upAlb->execute([$aid, $explicitTitle !== '' ? $explicitTitle : 'Imported Album', $explicitLoc, parseTs($rec['event_date'] ?? null), !empty($rec['category_id']) ? (string) $rec['category_id'] : 'events', $explicitTitle !== '' ? 1 : 0]);
                 $upImg->execute([$iid, $fn, $fp, $mime, $sz, $upDate, (int) ($rec['like_count'] ?? 0), (int) ($rec['dl_count'] ?? 0), $aid, $admin['user_id']]);
-                $upMeta->execute([$iid, $mid, $meta['camera'], $meta['lens'], $meta['exposure'], $meta['aperture'], $meta['focal_length'], $meta['shutter_speed'], $meta['date_taken']]);
+                upsertImageMetadata($pdo, $iid, $meta, $hasIsoCol, $mid);
+                if ($localFile) {
+                    foreach (extractIptcKeywords($localFile) as $kw) {
+                        $linkT->execute([$iid, getOrCreateTag($pdo, 'keyword', $kw)]);
+                    }
+                }
                 // Tags arrive as "name:value; name:value"
                 if (!empty($rec['tags'])) {
                     foreach (array_filter(array_map('trim', explode(';', (string) $rec['tags']))) as $pair) {
@@ -1006,6 +1089,48 @@ try {
             $pdo->commit();
         } catch (Throwable $e) { $pdo->rollBack(); jsonResponse(['error' => $e->getMessage()], 400); }
         jsonResponse(['ok' => true, 'imported_count' => $cnt], 201);
+    }
+
+    // POST /api/backfill-exif — admin extracts EXIF/IPTC for existing local images in MariaDB
+    if ($uri === '/api/backfill-exif' && $method === 'POST') {
+        requireAdmin();
+        if (!function_exists('exif_read_data')) {
+            jsonResponse(['error' => 'PHP exif extension is not enabled on this server'], 500);
+        }
+        $hasIsoCol = ensureMetadataIsoColumn($pdo);
+        $rows = $pdo->query('SELECT image_id, file_path FROM IMAGE')->fetchAll();
+        $processed = 0; $updated = 0; $missing = 0;
+        $pdo->beginTransaction();
+        try {
+            $linkT = $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)');
+            foreach ($rows as $row) {
+                $fp = (string) ($row['file_path'] ?? '');
+                if (!str_starts_with($fp, '/uploads/')) continue;
+                $localFile = safeFile(UPLOADS_DIR, substr($fp, 9));
+                if (!$localFile) { $missing++; continue; }
+                $processed++;
+                $meta = extractExif($localFile);
+                $hasAnyExif = $meta['camera'] || $meta['lens'] || $meta['aperture'] || $meta['focal_length'] || $meta['shutter_speed'] || $meta['iso'] || $meta['date_taken'];
+                if ($hasAnyExif) {
+                    upsertImageMetadata($pdo, (string) $row['image_id'], $meta, $hasIsoCol);
+                    $updated++;
+                }
+                foreach (extractIptcKeywords($localFile) as $kw) {
+                    $linkT->execute([(string) $row['image_id'], getOrCreateTag($pdo, 'keyword', $kw)]);
+                }
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+        jsonResponse([
+            'ok' => true,
+            'total_images' => count($rows),
+            'processed_local' => $processed,
+            'updated_with_exif' => $updated,
+            'missing_files' => $missing,
+        ]);
     }
 
     // No route matched
