@@ -195,16 +195,35 @@ function toggleMobile() {
 // PAGE ROUTING — SPA Navigation
 // -----------------------------------------------------------------------------
 
+// Prevent browser from restoring scroll position on Back/Forward or page refresh
+if ('scrollRestoration' in history) {
+  history.scrollRestoration = 'manual';
+}
+
+/** Updates location.hash without adding duplicate entries during popstate/init. */
+function setRouteHash(hash, push = true) {
+  if (location.hash === hash) return;
+  if (push) history.pushState(null, '', hash);
+  else      history.replaceState(null, '', hash);
+}
+
+/** Instantly resets window scroll to the top of the page (ignores smooth-scroll CSS). */
+function scrollPageToTop() {
+  window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+}
+
 /**
  * Show the home page (hero, categories, about, contact).
  * Hides all other pages, updates stats and category counts.
  */
-function showHome() {
+function showHome(pushHistory = true) {
+  currentAlbumId = null;
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('homePage').classList.add('active');
+  if (pushHistory && location.hash && location.hash !== '#') setRouteHash('#', true);
   updateStats();
   updateCounts();
-  window.scrollTo(0, 0);
+  scrollPageToTop();
 }
 
 /**
@@ -213,28 +232,32 @@ function showHome() {
  *
  * @param {string} cat - Category slug: "sports" | "automotive" | "portraits" | "environmental"
  */
-function showCategory(cat, sportFilter = 'All') {
-  currentCategory     = cat;
-  currentSportFilter  = sportFilter;
+function showCategory(cat, sportFilter = 'All', pushHistory = true) {
+  currentAlbumId     = null;
+  currentCategory    = cat;
+  currentSportFilter = sportFilter;
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('categoryPage').classList.add('active');
-  renderCategoryPage();
-  window.scrollTo(0, 0);
+  renderCategoryPage(pushHistory);
+  scrollPageToTop();
 }
 
 /**
  * Show the album view page for the given album ID.
- * Triggers a full render of the album's photo grid.
+ * Preserves scroll position only when staying within the same already-open album;
+ * scrolls to the top when opening an album, leaving one, or refreshing.
  *
  * @param {string} albumId - The album's unique ID (e.g. "album_1776106685061")
  */
-function showAlbum(albumId) {
-  currentAlbumId   = albumId;
-  currentAlbumSort = 'date_taken_asc';
+function showAlbum(albumId, pushHistory = true) {
+  const albumPage = document.getElementById('albumPage');
+  const sameAlbum = albumPage?.classList.contains('active') && currentAlbumId === albumId;
+  currentAlbumId  = albumId;
+  if (!sameAlbum) currentAlbumSort = 'date_taken_asc';
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.getElementById('albumPage').classList.add('active');
-  renderAlbumPage();
-  window.scrollTo(0, 0);
+  albumPage.classList.add('active');
+  renderAlbumPage(pushHistory);
+  if (!sameAlbum) scrollPageToTop();
 }
 
 // -----------------------------------------------------------------------------
@@ -263,7 +286,7 @@ const sportsList = ['All','Football','Soccer','Basketball','Baseball','Softball'
  * Renders the category page header (breadcrumb, title, sport tabs) and
  * calls renderAlbumsGrid() to populate the album cards below.
  */
-function renderCategoryPage() {
+function renderCategoryPage(pushHistory = true) {
   const meta = catMeta[currentCategory];
   document.getElementById('cat-breadcrumb').textContent  = meta.label;
   document.getElementById('cat-label').textContent       = meta.label;
@@ -280,7 +303,7 @@ function renderCategoryPage() {
     sportTabs.style.display = 'none';
   }
 
-  renderAlbumsGrid();
+  renderAlbumsGrid(pushHistory);
 }
 
 /**
@@ -293,7 +316,7 @@ function filterSport(sport) {
   document.querySelectorAll('.sport-tab').forEach(t =>
     t.classList.toggle('active', t.textContent === sport)
   );
-  renderAlbumsGrid();
+  renderAlbumsGrid(true);
 }
 
 /**
@@ -301,7 +324,7 @@ function filterSport(sport) {
  * Albums are sorted by date descending (most recent first).
  * Shows an empty state if no albums match the current filter.
  */
-function renderAlbumsGrid() {
+function renderAlbumsGrid(pushHistory = true) {
   let subStr = "";
   // Filter albums by current category
   let albums = db.albums.filter(a => a.category === currentCategory);
@@ -312,8 +335,7 @@ function renderAlbumsGrid() {
     subStr = "/" + currentSportFilter;
   }
 
-  // Add this page to the history
-  history.pushState( {},"", "#" + currentCategory + subStr );
+  setRouteHash("#" + currentCategory + subStr, pushHistory);
 
   // Sort by date descending
   albums.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
@@ -376,19 +398,18 @@ function renderAlbumsGrid() {
  * calls renderPhotosGrid() to populate the photo tiles.
  * Redirects to home if the album ID is not found in the database.
  */
-function renderAlbumPage() {
+function renderAlbumPage(pushHistory = true) {
   const album = db.albums.find(a => a.id === currentAlbumId);
-  if (!album) { showHome(); return; }
+  if (!album) { showHome(pushHistory); return; }
 
   const catLabel = catMeta[album.category]?.label || album.category;
-  
-  // Add this page to the history
-  history.pushState( {},"", `#album/${currentAlbumId}` );
+
+  setRouteHash(`#album/${currentAlbumId}`, pushHistory);
 
   // Breadcrumb — "Home › Sports Photography › Album Name"
   document.getElementById('albumBreadcrumb').innerHTML = `
-    <a href="#" onclick="showHome()">Home</a> ›
-    <a href="#${album.category}" onclick="showCategory('${album.category}')">${catLabel}</a> ›
+    <a href="#" onclick="event.preventDefault();showHome()">Home</a> ›
+    <a href="#${album.category}" onclick="event.preventDefault();showCategory('${album.category}')">${catLabel}</a> ›
     <span>${album.name}</span>
   `;
 
@@ -1578,30 +1599,31 @@ function downloadAlbum() {
  * If the hash matches a known album ID, navigate directly to that album.
  * Otherwise, fall back to the home page.
  */
-function handleHash() {
+function handleHash(pushHistory = false) {
   const hash = location.hash;
   if (hash.startsWith('#album/')) {
     const albumId = hash.replace('#album/', '');
     const album   = db.albums.find(a => a.id === albumId);
-    if (album) { showAlbum(albumId); return; }
+    if (album) { showAlbum(albumId, pushHistory); return; }
   }
   else if (hash.startsWith('#')) {
     const category = hash.replace('#', '').replace(/\/.*/, '');
     const sub = hash.replace(/.*\//, '').replace(/%20/g," ");
     if (catMeta[category]) {
       if( (sub != hash) && sportsList.includes( sub ) ) {
-      	showCategory(category, sub);
+      	showCategory(category, sub, pushHistory);
       } else {
-      	showCategory(category);
+      	showCategory(category, 'All', pushHistory);
       }
       return;
     }
   }
-  showHome();
+  showHome(pushHistory);
 }
 
-// Re-run hash handling when the URL fragment changes (e.g. back/forward navigation)
-window.addEventListener('hashchange', handleHash);
+// Handle browser back/forward (popstate for pushState entries, hashchange for manual hash edits)
+window.addEventListener('popstate', () => handleHash(false));
+window.addEventListener('hashchange', () => handleHash(false));
 
 // -----------------------------------------------------------------------------
 // STATS — Live counters in the About section
@@ -1700,7 +1722,7 @@ document.addEventListener('error', function(e) {
   isAdmin = !!auth.admin;
   if (typeof auth.comments_enabled === 'boolean') commentsEnabled = auth.comments_enabled;
 
-  if (!admin) {
+  if (!isAdmin) {
     // External visitor — hide static admin controls present at page load
     document.querySelectorAll('[onclick*="openAdmin"], [onclick*="Admin"]')
       .forEach(el => el.style.display = 'none');
@@ -1709,9 +1731,6 @@ document.addEventListener('error', function(e) {
   // Step 3 — Initialize sport selector visibility based on default category
   toggleSportGroup();
 
-  // Step 4 — Navigate to album if URL hash is present (e.g. shared link)
-  handleHash();
-
-  // Step 5 — Default to home page if no hash
-  if (!location.hash || location.hash === '#') showHome();
+  // Step 4 — Navigate to initial URL hash (falls back to home page and starts at top)
+  handleHash(false);
 })();
