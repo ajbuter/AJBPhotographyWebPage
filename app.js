@@ -661,8 +661,8 @@ function renderLightboxExif(meta) {
   }
 
   const parts = [];
-  if (meta.camera)        parts.push(`📷 ${escapeHtml(meta.camera)}`);
-  if (meta.lens)          parts.push(`🔭 ${escapeHtml(meta.lens)}`);
+  if (meta.camera)        parts.push(`${escapeHtml(meta.camera)}`);
+  if (meta.lens)          parts.push(`${escapeHtml(meta.lens)}`);
   if (meta.focal_length)  parts.push(`${meta.focal_length}mm`);
   if (meta.aperture)      parts.push(escapeHtml(meta.aperture));
   if (meta.shutter_speed) parts.push(escapeHtml(meta.shutter_speed));
@@ -670,7 +670,7 @@ function renderLightboxExif(meta) {
   if (meta.exposure)      parts.push(escapeHtml(meta.exposure));
 
   el.innerHTML = parts.length
-    ? `<span class="lightbox-exif-field">${parts.join(' · ')}</span>`
+    ? `<span class="lightbox-exif-field">${parts.join(' ')}</span>`
     : '<span class="lightbox-exif-empty">No EXIF data available</span>';
 }
 
