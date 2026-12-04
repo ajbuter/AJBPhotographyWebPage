@@ -670,7 +670,7 @@ function renderLightboxExif(meta) {
   if (meta.exposure)      parts.push(escapeHtml(meta.exposure));
 
   el.innerHTML = parts.length
-    ? `<span class="lightbox-exif-field">${parts.join('   ')}</span>`
+    ? `<span class="lightbox-exif-field">${parts.join(' -- ')}</span>`
     : '<span class="lightbox-exif-empty">No EXIF data available</span>';
 }
 
