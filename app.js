@@ -468,7 +468,7 @@ function renderPhotosGrid(album) {
   // Empty state — shown when album has no photos yet
   if (photos.length === 0) {
     grid.innerHTML = `
-      <div class="empty-state" style="grid-column:1/-1">
+      <div class="empty-state" style="width:100%;">
         <div class="empty-state-icon">📸</div>
         <p class="empty-state-text">No photos yet. Click "+ Add Photos" to get started.</p>
       </div>`;
@@ -489,12 +489,14 @@ function renderPhotosGrid(album) {
     const likes = p.like_count || 0;
     const dls   = p.dl_count || 0;
     const cmts  = p.comment_count || 0;
+    const ratio = p._ratio || (4 / 3);
     const rightStats = [];
     if (isAdmin)      rightStats.push(`<span id="tile-dl-count-${p.id}" title="Downloads">↓ ${dls}</span>`);
     if (showComments) rightStats.push(`<span id="tile-cmt-count-${p.id}" title="Comments">💬 ${cmts}</span>`);
     return `
-    <div class="photo-item" onclick="openLightbox(${i})">
-      <img src="${getThumbUrl(p.url)}" alt="${escapeHtml(p.file_name || `Photo ${i + 1}`)}" loading="lazy">
+    <div class="photo-item" data-ratio="${ratio}" onclick="openLightbox(${i})">
+      <img src="${getThumbUrl(p.url)}" alt="${escapeHtml(p.file_name || `Photo ${i + 1}`)}" loading="lazy"
+           onload="onAlbumPhotoLoad(this, '${p.id}')">
       <div class="photo-item-overlay">
         <span class="photo-item-overlay-icon">⊕</span>
       </div>
@@ -510,7 +512,103 @@ function renderPhotosGrid(album) {
       </div>
     </div>`;
   }).join('');
+
+  layoutAlbumRows();
 }
+
+let albumLayoutRaf = null;
+
+/** Schedules a single animation-frame pass to justify the album photo rows. */
+function scheduleAlbumLayout() {
+  if (albumLayoutRaf !== null) return;
+  albumLayoutRaf = requestAnimationFrame(() => {
+    albumLayoutRaf = null;
+    layoutAlbumRows();
+  });
+}
+
+/** Updates a tile's aspect ratio when its thumbnail finishes loading and re-justifies rows. */
+function onAlbumPhotoLoad(imgEl, photoId) {
+  if (!imgEl.naturalWidth || !imgEl.naturalHeight) return;
+  const ratio = imgEl.naturalWidth / imgEl.naturalHeight;
+  const photo = findPhotoById(photoId);
+  if (photo) photo._ratio = ratio;
+
+  const tile = imgEl.closest('.photo-item');
+  if (tile) {
+    const prev = parseFloat(tile.dataset.ratio);
+    tile.dataset.ratio = String(ratio);
+    if (!Number.isFinite(prev) || Math.abs(prev - ratio) > 0.01) {
+      scheduleAlbumLayout();
+    }
+  }
+}
+
+/**
+ * Sizes .photo-item tiles inside #albumPhotosGrid into justified horizontal rows,
+ * keeping each photo's natural aspect ratio and exact left-to-right sort order.
+ */
+function layoutAlbumRows() {
+  const grid = document.getElementById('albumPhotosGrid');
+  if (!grid || !document.getElementById('albumPage')?.classList.contains('active')) return;
+
+  const containerWidth = Math.floor(grid.clientWidth);
+  if (containerWidth <= 0) return;
+
+  const items = Array.from(grid.querySelectorAll('.photo-item'))
+    .filter(el => el.style.display !== 'none');
+  if (!items.length) return;
+
+  const gap     = 6;
+  const targetH = containerWidth >= 900 ? 260 : (containerWidth >= 600 ? 210 : 170);
+
+  const flushRow = (row, isLastRow) => {
+    const n         = row.length;
+    const available = containerWidth - gap * (n - 1);
+    const ratioSum  = row.reduce((s, r) => s + r.ratio, 0);
+    if (ratioSum <= 0 || available <= 0) return;
+
+    // Incomplete final row stays at targetH instead of stretching lonely portraits full-width
+    const rowH = isLastRow
+      ? Math.min(targetH, Math.floor(available / ratioSum))
+      : Math.max(100, Math.round(available / ratioSum));
+
+    let usedWidth = 0;
+    row.forEach((entry, idx) => {
+      const w = (!isLastRow && idx === n - 1)
+        ? Math.max(40, available - usedWidth)
+        : Math.max(40, Math.round(entry.ratio * rowH));
+      usedWidth += w;
+      entry.el.style.width  = `${w}px`;
+      entry.el.style.height = `${rowH}px`;
+    });
+  };
+
+  let currentRow  = [];
+  let rowRatioSum = 0;
+
+  for (const el of items) {
+    const rawRatio = parseFloat(el.dataset.ratio);
+    const ratio = Number.isFinite(rawRatio) && rawRatio > 0
+      ? Math.min(3.2, Math.max(0.35, rawRatio))
+      : (4 / 3);
+
+    currentRow.push({ el, ratio });
+    rowRatioSum += ratio;
+
+    if (rowRatioSum * targetH + gap * (currentRow.length - 1) >= containerWidth) {
+      flushRow(currentRow, false);
+      currentRow  = [];
+      rowRatioSum = 0;
+    }
+  }
+
+  if (currentRow.length > 0) {
+    flushRow(currentRow, true);
+  }
+}
+
+window.addEventListener('resize', scheduleAlbumLayout);
 
 // -----------------------------------------------------------------------------
 // LIGHTBOX — Viewer, EXIF metadata, Likes, Downloads, Comments
@@ -542,8 +640,8 @@ function renderLightboxExif(meta) {
   }
 
   const parts = [];
-  if (meta.camera)        parts.push(`${escapeHtml(meta.camera)}`);
-  if (meta.lens)          parts.push(`${escapeHtml(meta.lens)}`);
+  if (meta.camera)        parts.push(`📷 ${escapeHtml(meta.camera)}`);
+  if (meta.lens)          parts.push(`🔭 ${escapeHtml(meta.lens)}`);
   if (meta.focal_length)  parts.push(`${meta.focal_length}mm`);
   if (meta.aperture)      parts.push(escapeHtml(meta.aperture));
   if (meta.shutter_speed) parts.push(escapeHtml(meta.shutter_speed));
@@ -551,7 +649,7 @@ function renderLightboxExif(meta) {
   if (meta.exposure)      parts.push(escapeHtml(meta.exposure));
 
   el.innerHTML = parts.length
-    ? `<span class="lightbox-exif-field">${parts.join('   ')}</span>`
+    ? `<span class="lightbox-exif-field">${parts.join(' · ')}</span>`
     : '<span class="lightbox-exif-empty">No EXIF data available</span>';
 }
 
@@ -1571,8 +1669,12 @@ document.addEventListener('error', function(e) {
 
   // Hide the closest known container, or just the image itself
   const container = e.target.closest('.photo-item, .album-card, .upload-preview-item');
-  if (container) container.style.display = 'none';
-  else           e.target.style.display  = 'none';
+  if (container) {
+    container.style.display = 'none';
+    if (container.classList.contains('photo-item')) scheduleAlbumLayout();
+  } else {
+    e.target.style.display = 'none';
+  }
 }, true); // true = capture phase, ensures this fires for all images
 
 // -----------------------------------------------------------------------------

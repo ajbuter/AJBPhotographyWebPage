@@ -595,7 +595,7 @@ section { padding: 6rem 0; }
 }
 .lightbox-exif-field {
   padding: 5px 14px;
-  border-radius: 10px;
+  border-radius: 100px;
   background: rgba(255,255,255,0.07);
   border: 1px solid rgba(56,242,245,0.22);
   color: rgba(255,255,255,0.85);
@@ -758,22 +758,25 @@ section { padding: 6rem 0; }
 }
 .album-sort-select { width: auto; min-width: 220px; padding: 7px 12px; font-size: 0.82rem; }
 
-/* Photo grid — auto-fills, 280px minimum column width */
+/* Justified horizontal rows — natural aspect ratios with aligned row edges */
 .album-photos-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 6px;
   padding: 1.5rem 0 3rem;
 }
 
-/* Individual photo tile — aspect ratio locked, zoom on hover */
+/* Individual photo tile — sized dynamically by layoutAlbumRows() */
 .photo-item {
-  aspect-ratio: 4/3;
+  width: 320px;
+  height: 240px;
+  flex: 0 0 auto;
   overflow: hidden; cursor: pointer; position: relative;
   background: var(--cyan-pale); border-radius: 4px;
   display: flex; align-items: center; justify-content: center;
 }
-.photo-item img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.4s; }
+.photo-item img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.4s; }
 .photo-item:hover img { transform: scale(1.05); }
 
 /* Cyan overlay with expand icon — fades in on hover */
