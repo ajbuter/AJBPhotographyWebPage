@@ -764,7 +764,7 @@ section { padding: 6rem 0; }
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 6px;
-  padding: 1.5rem 0 3rem;
+  padding: 3rem 1.5rem 5rem;
 }
 
 /* Individual photo tile — sized dynamically by layoutAlbumRows() */
