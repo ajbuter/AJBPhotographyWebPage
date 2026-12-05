@@ -58,8 +58,19 @@ let currentAlbumId = null;
 /** The currently active sport filter in the sports category ("All" or a sport name) */
 let currentSportFilter = 'All';
 
+/** The currently active tag filter in the category album view ("All" or a tag value) */
+let currentTagFilter = 'All';
+
 /** Current sort mode for the album photo grid (default: timestamp taken) */
 let currentAlbumSort = 'date_taken_asc';
+
+/** Home background carousel timer & active slide index */
+let heroCarouselTimer = null;
+let heroCarouselIndex = 0;
+
+/** Minimal monochrome SVG icons used in place of emojis */
+const CAMERA_ICON_SVG  = '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
+const COMMENT_ICON_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
 
 /** Array of image URLs for the currently open album — used by the lightbox */
 let lightboxImages = [];
@@ -168,6 +179,7 @@ async function loadDb() {
   const res = await fetch('/api/db');
   db = await res.json();
   if (typeof db.comments_enabled === 'boolean') commentsEnabled = db.comments_enabled;
+  renderHeroCarousel();
   console.log('[db] Loaded:', db);
 }
 
@@ -232,10 +244,11 @@ function showHome(pushHistory = true) {
  *
  * @param {string} cat - Category slug: "sports" | "automotive" | "portraits" | "environmental"
  */
-function showCategory(cat, sportFilter = 'All', pushHistory = true) {
+function showCategory(cat, sportFilter = 'All', pushHistory = true, tagFilter = 'All') {
   currentAlbumId     = null;
   currentCategory    = cat;
   currentSportFilter = sportFilter;
+  currentTagFilter   = tagFilter;
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('categoryPage').classList.add('active');
   renderCategoryPage(pushHistory);
@@ -269,70 +282,123 @@ function showAlbum(albumId, pushHistory = true) {
  * and the empty state icons within the albums grid.
  */
 const catMeta = {
-  sports:        { label: 'Sports Photography',        title: 'Action &amp; <em>Sports</em>',      icon: '🏆' },
-  automotive:    { label: 'Automotive Photography',    title: 'Cars &amp; <em>Automotive</em>',    icon: '🚗' },
-  portraits:     { label: 'Portrait Photography',      title: 'Portraits &amp; <em>People</em>',   icon: '🎭' },
-  environmental: { label: 'Environmental Photography', title: 'Nature &amp; <em>Environment</em>', icon: '🌿' },
-  events:        { label: 'Events Photography',         title: 'Events &amp; <em>Gatherings</em>',  icon: '🎉' },
+  sports:        { label: 'Sports Photography',        title: 'Action &amp; <em>Sports</em>' },
+  automotive:    { label: 'Automotive Photography',    title: 'Cars &amp; <em>Automotive</em>' },
+  portraits:     { label: 'Portrait Photography',      title: 'Portraits &amp; <em>People</em>' },
+  environmental: { label: 'Environmental Photography', title: 'Nature &amp; <em>Environment</em>' },
+  events:        { label: 'Events Photography',        title: 'Events &amp; <em>Gatherings</em>' },
 };
 
 /**
- * Full list of sport types used for the filter tabs in the Sports category.
+ * Full list of sport types used for the Sport filter in the Sports category.
  * "All" is a special value that disables filtering.
  */
 const sportsList = ['All','Football','Soccer','Basketball','Baseball','Softball','Volleyball','Track & Field','Swimming','Tennis','Other'];
 
-/**
- * Renders the category page header (breadcrumb, title, sport tabs) and
- * calls renderAlbumsGrid() to populate the album cards below.
- */
-function renderCategoryPage(pushHistory = true) {
-  const meta = catMeta[currentCategory];
-  document.getElementById('cat-breadcrumb').textContent  = meta.label;
-  document.getElementById('cat-label').textContent       = meta.label;
-  document.getElementById('cat-title').innerHTML         = meta.title;
-
-  // Show sport filter tabs only for the Sports category
-  const sportTabs = document.getElementById('sportTabs');
-  if (currentCategory === 'sports') {
-    sportTabs.style.display = 'flex';
-    sportTabs.innerHTML = sportsList.map(s =>
-      `<button class="sport-tab ${s === currentSportFilter ? 'active' : ''}" onclick="filterSport('${s}')">${s}</button>`
-    ).join('');
-  } else {
-    sportTabs.style.display = 'none';
+/** Collects unique album tags for the current category (excluding redundant sport names). */
+function getCategoryTagOptions(cat) {
+  const tagsByLower = new Map();
+  for (const alb of db.albums || []) {
+    if (alb.category !== cat) continue;
+    for (const t of alb.tags || []) {
+      const clean = String(t || '').trim();
+      if (!clean) continue;
+      if (cat === 'sports' && alb.sport && clean.toLowerCase() === String(alb.sport).toLowerCase()) continue;
+      const key = clean.toLowerCase();
+      if (!tagsByLower.has(key)) tagsByLower.set(key, clean);
+    }
   }
+  return Array.from(tagsByLower.values()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+}
 
-  renderAlbumsGrid(pushHistory);
+/** Updates visibility of the Clear Filters button on the category page. */
+function syncClearFilterBtn() {
+  const btn = document.getElementById('clearAlbumFiltersBtn');
+  if (!btn) return;
+  const active = (currentCategory === 'sports' && currentSportFilter !== 'All') || currentTagFilter !== 'All';
+  btn.style.display = active ? '' : 'none';
 }
 
 /**
- * Updates the active sport filter tab and re-renders the albums grid.
- * @param {string} sport - Sport name or "All"
+ * Renders the category page header and filter controls (Sport + Tags),
+ * then calls renderAlbumsGrid() to populate the album cards below.
  */
-function filterSport(sport) {
-  currentSportFilter = sport;
-  // Update active state on all tab buttons
-  document.querySelectorAll('.sport-tab').forEach(t =>
-    t.classList.toggle('active', t.textContent === sport)
-  );
+function renderCategoryPage(pushHistory = true) {
+  const meta = catMeta[currentCategory];
+  document.getElementById('cat-breadcrumb').textContent = meta.label;
+  document.getElementById('cat-label').textContent      = meta.label;
+  document.getElementById('cat-title').innerHTML        = meta.title;
+
+  const sportSel = document.getElementById('albumSportFilter');
+  if (sportSel) {
+    if (currentCategory === 'sports') {
+      sportSel.style.display = '';
+      sportSel.innerHTML = sportsList.map(s =>
+        `<option value="${escapeHtml(s)}">${s === 'All' ? 'All Sports' : escapeHtml(s)}</option>`
+      ).join('');
+      sportSel.value = sportsList.includes(currentSportFilter) ? currentSportFilter : 'All';
+      currentSportFilter = sportSel.value;
+    } else {
+      sportSel.style.display = 'none';
+      currentSportFilter = 'All';
+    }
+  }
+
+  const tagSel = document.getElementById('albumTagFilter');
+  if (tagSel) {
+    const tagOpts = getCategoryTagOptions(currentCategory);
+    tagSel.innerHTML = ['<option value="All">All Tags</option>']
+      .concat(tagOpts.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`))
+      .join('');
+    const matchedTag = tagOpts.find(t => t.toLowerCase() === String(currentTagFilter || '').toLowerCase());
+    tagSel.value = matchedTag || 'All';
+    currentTagFilter = tagSel.value;
+  }
+
+  syncClearFilterBtn();
+  renderAlbumsGrid(pushHistory);
+}
+
+/** Handles Sport and/or Tag filter changes in the category toolbar. */
+function onAlbumFilterChange() {
+  const sportSel = document.getElementById('albumSportFilter');
+  const tagSel   = document.getElementById('albumTagFilter');
+  currentSportFilter = (currentCategory === 'sports' && sportSel) ? (sportSel.value || 'All') : 'All';
+  currentTagFilter   = tagSel ? (tagSel.value || 'All') : 'All';
+  syncClearFilterBtn();
+  renderAlbumsGrid(true);
+}
+
+/** Resets both Sport and Tag filters on the category page. */
+function clearAlbumFilters() {
+  currentSportFilter = 'All';
+  currentTagFilter   = 'All';
+  const sportSel = document.getElementById('albumSportFilter');
+  const tagSel   = document.getElementById('albumTagFilter');
+  if (sportSel) sportSel.value = 'All';
+  if (tagSel)   tagSel.value   = 'All';
+  syncClearFilterBtn();
   renderAlbumsGrid(true);
 }
 
 /**
- * Renders the grid of album cards for the current category and sport filter.
+ * Renders the grid of album cards for the current category and sport/tag filters.
  * Albums are sorted by date descending (most recent first).
- * Shows an empty state if no albums match the current filter.
+ * Shows an empty state if no albums match the active filters.
  */
 function renderAlbumsGrid(pushHistory = true) {
   let subStr = "";
   // Filter albums by current category
   let albums = db.albums.filter(a => a.category === currentCategory);
 
-  // Further filter by sport if in Sports category and a specific sport is selected
+  // Filter by sport (if Sports category) and/or album tag
   if (currentCategory === 'sports' && currentSportFilter !== 'All') {
     albums = albums.filter(a => a.sport === currentSportFilter);
     subStr = "/" + currentSportFilter;
+  }
+  if (currentTagFilter !== 'All') {
+    const tagNeedle = currentTagFilter.toLowerCase();
+    albums = albums.filter(a => (a.tags || []).some(t => String(t).trim().toLowerCase() === tagNeedle));
   }
 
   setRouteHash("#" + currentCategory + subStr, pushHistory);
@@ -346,10 +412,13 @@ function renderAlbumsGrid(pushHistory = true) {
 
   // Empty state — shown when no albums match the filter
   if (albums.length === 0) {
+    const emptyMsg = (currentSportFilter !== 'All' || currentTagFilter !== 'All')
+      ? 'No albums match the selected filters.'
+      : 'No albums yet. Click "+ New Album" to get started.';
     grid.innerHTML = `
       <div class="empty-state" style="grid-column:1/-1">
-        <div class="empty-state-icon">${catMeta[currentCategory].icon}</div>
-        <p class="empty-state-text">No albums yet. Click "New Album" to get started.</p>
+        <div class="empty-state-icon">${CAMERA_ICON_SVG}</div>
+        <p class="empty-state-text">${emptyMsg}</p>
       </div>`;
     return;
   }
@@ -361,27 +430,27 @@ function renderAlbumsGrid(pushHistory = true) {
     const dateStr = a.date
       ? new Date(a.date + 'T12:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
       : '';
-    const tags = (a.tags || []).slice(0, 3).map(t => `<span class="album-tag">${t}</span>`).join('');
+    const tags = (a.tags || []).slice(0, 3).map(t => `<span class="album-tag">${escapeHtml(t)}</span>`).join('');
 
     return `
     <div class="album-card" onclick="showAlbum('${a.id}')">
       <div class="album-thumb">
         ${thumb
-          ? `<img src="${thumb}" alt="${a.name}" loading="lazy">`
-          : `<div class="album-thumb-placeholder">${catMeta[currentCategory].icon}</div>`
+          ? `<img src="${thumb}" alt="${escapeHtml(a.name)}" loading="lazy">`
+          : `<div class="album-thumb-placeholder">${CAMERA_ICON_SVG}</div>`
         }
         <span class="album-thumb-count">${count} photo${count !== 1 ? 's' : ''}</span>
       </div>
       <div class="album-info">
-        <div class="album-title">${a.name}</div>
+        <div class="album-title">${escapeHtml(a.name)}</div>
         <div class="album-meta">
-          ${a.sport  ? `<span>🏅 ${a.sport}</span>` : ''}
-          ${dateStr  ? `<span>📅 ${dateStr}</span>`  : ''}
+          ${a.sport  ? `<span>${escapeHtml(a.sport)}</span>` : ''}
+          ${dateStr  ? `<span>${dateStr}</span>`  : ''}
         </div>
         <div style="margin-bottom:0.75rem;">${tags}</div>
         <div class="album-actions">
-          <button class="btn-sm btn-share" onclick="event.stopPropagation();shareAlbumById('${a.id}')">🔗 Share</button>
-          ${isAdmin ? `<button class="btn-sm btn-edit-album" onclick="event.stopPropagation();openAdminEditAlbum('${a.id}')">✏️ Edit</button>` : ''}
+          <button class="btn-sm btn-share" onclick="event.stopPropagation();shareAlbumById('${a.id}')">Share</button>
+          ${isAdmin ? `<button class="btn-sm btn-edit-album" onclick="event.stopPropagation();openAdminEditAlbum('${a.id}')">Edit</button>` : ''}
           <button class="btn-sm btn-view">View Album →</button>
         </div>
       </div>
@@ -490,7 +559,7 @@ function renderPhotosGrid(album) {
   if (photos.length === 0) {
     grid.innerHTML = `
       <div class="empty-state" style="width:100%;">
-        <div class="empty-state-icon">📸</div>
+        <div class="empty-state-icon">${CAMERA_ICON_SVG}</div>
         <p class="empty-state-text">No photos yet. Click "+ Add Photos" to get started.</p>
       </div>`;
     lightboxPhotos = [];
@@ -513,14 +582,11 @@ function renderPhotosGrid(album) {
     const ratio = p._ratio || (4 / 3);
     const rightStats = [];
     if (isAdmin)      rightStats.push(`<span id="tile-dl-count-${p.id}" title="Downloads">↓ ${dls}</span>`);
-    if (showComments) rightStats.push(`<span id="tile-cmt-count-${p.id}" title="Comments">💬 ${cmts}</span>`);
+    if (showComments) rightStats.push(`<span id="tile-cmt-count-${p.id}" title="Comments" style="display:inline-flex;align-items:center;gap:3px;">${COMMENT_ICON_SVG} ${cmts}</span>`);
     return `
     <div class="photo-item" data-ratio="${ratio}" onclick="openLightbox(${i})">
       <img src="${getThumbUrl(p.url)}" alt="${escapeHtml(p.file_name || `Photo ${i + 1}`)}" loading="lazy"
            onload="onAlbumPhotoLoad(this, '${p.id}')">
-      <div class="photo-item-overlay">
-        <span class="photo-item-overlay-icon">⊕</span>
-      </div>
       <div class="photo-item-stats">
         <span class="photo-stat-group">
           <button type="button" class="photo-like-btn ${liked ? 'liked' : ''}" id="tile-like-${p.id}"
@@ -661,8 +727,8 @@ function renderLightboxExif(meta) {
   }
 
   const parts = [];
-  if (meta.camera)        parts.push(`${escapeHtml(meta.camera)}`);
-  if (meta.lens)          parts.push(`${escapeHtml(meta.lens)}`);
+  if (meta.camera)        parts.push(escapeHtml(meta.camera));
+  if (meta.lens)          parts.push(escapeHtml(meta.lens));
   if (meta.focal_length)  parts.push(`${meta.focal_length}mm`);
   if (meta.aperture)      parts.push(escapeHtml(meta.aperture));
   if (meta.shutter_speed) parts.push(escapeHtml(meta.shutter_speed));
@@ -670,7 +736,7 @@ function renderLightboxExif(meta) {
   if (meta.exposure)      parts.push(escapeHtml(meta.exposure));
 
   el.innerHTML = parts.length
-    ? `<span class="lightbox-exif-field">${parts.join(' / ')}</span>`
+    ? `<span class="lightbox-exif-field">${parts.join(' · ')}</span>`
     : '<span class="lightbox-exif-empty">No EXIF data available</span>';
 }
 
@@ -693,7 +759,7 @@ function syncPhotoStatBadges(photo) {
   const tileDlCnt = document.getElementById(`tile-dl-count-${photo.id}`);
   if (tileDlCnt) tileDlCnt.textContent = `↓ ${dls}`;
   const tileCmtCnt = document.getElementById(`tile-cmt-count-${photo.id}`);
-  if (tileCmtCnt) tileCmtCnt.textContent = `💬 ${cmts}`;
+  if (tileCmtCnt) tileCmtCnt.innerHTML = `${COMMENT_ICON_SVG} ${cmts}`;
 
   const activePhoto = lightboxPhotos[lightboxIndex];
   if (activePhoto && activePhoto.id === photo.id) {
@@ -913,8 +979,13 @@ async function deleteLightboxComment(commentId, photoId) {
   showToast('Comment deleted.');
 }
 
-// Keyboard navigation — only active when lightbox is open (ignored while typing)
+// Keyboard navigation — closes modals on Escape; arrow nav when lightbox is open
 document.addEventListener('keydown', e => {
+  const heroModal = document.getElementById('heroCarouselModal');
+  if (e.key === 'Escape' && heroModal && heroModal.classList.contains('open')) {
+    closeHeroCarouselAdmin();
+    return;
+  }
   if (!document.getElementById('lightbox').classList.contains('open')) return;
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName);
   if (e.key === 'Escape') { closeLightbox(); return; }
@@ -1058,9 +1129,205 @@ async function backfillExistingExif(force = false) {
     showToast(`${force ? 'Force-updated' : 'Synced'} EXIF for ${data.updated_with_exif ?? 0} of ${data.processed_local ?? 0} local photos!`);
   } finally {
     if (syncBtn)  { syncBtn.disabled  = false; syncBtn.textContent  = '↻ Sync EXIF'; }
-    if (forceBtn) { forceBtn.disabled = false; forceBtn.textContent = '⚡ Force EXIF (All Albums)'; }
+    if (forceBtn) { forceBtn.disabled = false; forceBtn.textContent = 'Force EXIF (All Albums)'; }
   }
 }
+
+// -----------------------------------------------------------------------------
+// HOME BACKGROUND CAROUSEL & ADMIN MODAL
+// -----------------------------------------------------------------------------
+
+/** Renders the home page background carousel from db.hero_carousel (or restores gradient). */
+function renderHeroCarousel() {
+  const hero  = document.getElementById('hero');
+  const track = document.getElementById('heroCarouselTrack');
+  if (!hero || !track) return;
+
+  if (heroCarouselTimer) {
+    clearInterval(heroCarouselTimer);
+    heroCarouselTimer = null;
+  }
+
+  const cfg    = db.hero_carousel || {};
+  const images = Array.isArray(cfg.images) ? cfg.images : [];
+
+  if (!cfg.enabled || images.length === 0) {
+    hero.classList.remove('hero--carousel');
+    track.innerHTML = '';
+    return;
+  }
+
+  hero.classList.add('hero--carousel');
+  heroCarouselIndex = 0;
+  track.innerHTML = images.map((url, idx) =>
+    `<div class="hero-carousel-slide ${idx === 0 ? 'active' : ''}" style="background-image:url('${escapeHtml(url)}')"></div>`
+  ).join('');
+
+  if (images.length > 1) {
+    heroCarouselTimer = setInterval(() => {
+      const slides = track.querySelectorAll('.hero-carousel-slide');
+      if (slides.length < 2) return;
+      slides[heroCarouselIndex]?.classList.remove('active');
+      heroCarouselIndex = (heroCarouselIndex + 1) % slides.length;
+      slides[heroCarouselIndex]?.classList.add('active');
+    }, 5500);
+  }
+}
+
+/** Opens the home background carousel admin modal. */
+function openHeroCarouselAdmin() {
+  const modal = document.getElementById('heroCarouselModal');
+  if (!modal) return;
+  renderHeroCarouselAdminModal();
+  modal.classList.add('open');
+  document.body.style.overflow = 'hidden';
+}
+
+/** Closes the home background carousel admin modal. */
+function closeHeroCarouselAdmin() {
+  const modal = document.getElementById('heroCarouselModal');
+  if (!modal) return;
+  modal.classList.remove('open');
+  document.body.style.overflow = '';
+}
+
+/** Populates the Home Background Carousel admin modal UI from db.hero_carousel. */
+function renderHeroCarouselAdminModal() {
+  const cfg      = db.hero_carousel || { enabled: true, excluded_covers: [], manual_images: [], album_covers: [], images: [] };
+  const toggle   = document.getElementById('heroCarouselEnabledToggle');
+  const countEl  = document.getElementById('heroCarouselCount');
+  const grid     = document.getElementById('heroCarouselAdminGrid');
+  const exWrap   = document.getElementById('heroCarouselExcludedWrap');
+  const exGrid   = document.getElementById('heroCarouselExcludedGrid');
+
+  if (toggle) toggle.checked = cfg.enabled !== false;
+
+  const images    = cfg.images || [];
+  const manualSet = new Set(cfg.manual_images || []);
+  if (countEl) countEl.textContent = `(${images.length})`;
+
+  if (grid) {
+    grid.innerHTML = images.length === 0
+      ? '<p style="color:var(--muted);font-size:0.8rem;">No images in carousel.</p>'
+      : images.map(url => {
+          const isManual = manualSet.has(url);
+          const safeUrl  = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+          return `
+            <div class="edit-photo-item" style="position:relative;">
+              <img src="${getThumbUrl(url)}" alt="" style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--border);">
+              <span class="edit-photo-badge">${isManual ? 'Custom' : 'Cover'}</span>
+              <button type="button" data-url="${safeUrl}"
+                      onclick="removeHeroCarouselImage(this.dataset.url, ${isManual})"
+                      style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,0.75);border:none;color:#fff;border-radius:50%;width:20px;height:20px;font-size:0.65rem;cursor:pointer;line-height:1;"
+                      title="Remove from carousel">✕</button>
+            </div>`;
+        }).join('');
+  }
+
+  const excluded = cfg.excluded_covers || [];
+  if (exWrap && exGrid) {
+    exWrap.style.display = excluded.length ? 'block' : 'none';
+    exGrid.innerHTML = excluded.map(url => {
+      const safeUrl = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+      return `
+        <div class="edit-photo-item" style="position:relative;opacity:0.75;">
+          <img src="${getThumbUrl(url)}" alt="" style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--border);">
+          <button type="button" data-url="${safeUrl}"
+                  onclick="restoreHeroCarouselCover(this.dataset.url)"
+                  style="position:absolute;inset:auto 4px 4px 4px;background:var(--cyan);border:none;color:var(--charcoal);border-radius:4px;padding:2px 4px;font-size:0.62rem;font-weight:600;cursor:pointer;">Restore</button>
+        </div>`;
+    }).join('');
+  }
+}
+
+/** Saves updated hero_carousel config to MariaDB and refreshes UI. */
+async function saveHeroCarouselConfig(patch) {
+  const cur  = db.hero_carousel || { enabled: true, excluded_covers: [], manual_images: [] };
+  const body = {
+    enabled:         patch.enabled ?? cur.enabled ?? true,
+    excluded_covers: patch.excluded_covers ?? cur.excluded_covers ?? [],
+    manual_images:   patch.manual_images ?? cur.manual_images ?? [],
+  };
+  const res  = await fetch('/api/hero-carousel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || 'Failed to update carousel.'); return false; }
+  await loadDb();
+  renderHeroCarouselAdminModal();
+  return true;
+}
+
+/** Toggles the home background carousel on or off. */
+async function toggleHeroCarouselFeature(enabled) {
+  if (await saveHeroCarouselConfig({ enabled })) {
+    showToast(`Home background carousel ${enabled ? 'enabled' : 'disabled'}.`);
+  }
+}
+
+/** Removes an album cover (excludes it) or custom image from the home carousel. */
+async function removeHeroCarouselImage(url, isManual) {
+  const cur = db.hero_carousel || { excluded_covers: [], manual_images: [] };
+  const manual   = (cur.manual_images || []).filter(u => u !== url);
+  const excluded = [...(cur.excluded_covers || [])];
+  if (!isManual && !excluded.includes(url)) excluded.push(url);
+  if (await saveHeroCarouselConfig({ excluded_covers: excluded, manual_images: manual })) {
+    showToast('Removed from carousel.');
+  }
+}
+
+/** Restores a previously removed album cover back into the home carousel. */
+async function restoreHeroCarouselCover(url) {
+  const cur = db.hero_carousel || { excluded_covers: [] };
+  const excluded = (cur.excluded_covers || []).filter(u => u !== url);
+  if (await saveHeroCarouselConfig({ excluded_covers: excluded })) {
+    showToast('Cover restored to carousel.');
+  }
+}
+
+/** Uploads one or more images and appends them manually to the home carousel. */
+async function addHeroCarouselFiles(e) {
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  const cur    = db.hero_carousel || { excluded_covers: [], manual_images: [] };
+  const manual = [...(cur.manual_images || [])];
+
+  for (const file of files) {
+    const formData = new FormData();
+    formData.append('photos', file);
+    const res  = await fetch('/api/upload', { method: 'POST', body: formData });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.urls?.length) { showToast(data.error || 'Upload failed.'); continue; }
+    for (const u of data.urls) {
+      if (!manual.includes(u)) manual.push(u);
+    }
+  }
+  e.target.value = '';
+  if (await saveHeroCarouselConfig({ manual_images: manual })) {
+    showToast('Added image(s) to carousel!');
+  }
+}
+
+/** Manually adds an image URL to the home background carousel. */
+async function addHeroCarouselUrl() {
+  const input = document.getElementById('heroCarouselUrlInput');
+  const url   = input ? input.value.trim() : '';
+  if (!url) { showToast('Enter an image URL.'); return; }
+  const cur      = db.hero_carousel || { excluded_covers: [], manual_images: [] };
+  const manual   = [...(cur.manual_images || [])];
+  const excluded = (cur.excluded_covers || []).filter(u => u !== url);
+  if (!manual.includes(url)) manual.push(url);
+  if (await saveHeroCarouselConfig({ excluded_covers: excluded, manual_images: manual })) {
+    if (input) input.value = '';
+    showToast('Image URL added to carousel!');
+  }
+}
+
+document.getElementById('heroCarouselModal')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('heroCarouselModal')) closeHeroCarouselAdmin();
+});
 
 /**
  * Handles cover image file selection.
@@ -1724,7 +1991,7 @@ document.addEventListener('error', function(e) {
 
   if (!isAdmin) {
     // External visitor — hide static admin controls present at page load
-    document.querySelectorAll('[onclick*="openAdmin"], [onclick*="Admin"]')
+    document.querySelectorAll('[onclick*="openAdmin"], [onclick*="Admin"], [data-admin-only]')
       .forEach(el => el.style.display = 'none');
   }
 

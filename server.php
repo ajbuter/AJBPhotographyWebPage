@@ -338,6 +338,65 @@ function ensureCommentsTable(PDO $pdo): bool {
     }
 }
 
+// Normalize hero_carousel config array
+function normalizeHeroCarouselCfg(array $raw): array {
+    $cleanList = static fn(mixed $arr): array => is_array($arr)
+        ? array_values(array_unique(array_filter(array_map(static fn($u) => is_string($u) ? trim($u) : '', $arr), static fn($u) => $u !== '')))
+        : [];
+    return [
+        'enabled'         => array_key_exists('enabled', $raw) ? (bool) $raw['enabled'] : true,
+        'excluded_covers' => $cleanList($raw['excluded_covers'] ?? []),
+        'manual_images'   => $cleanList($raw['manual_images'] ?? []),
+    ];
+}
+
+// Ensure SITE_SETTING table exists and load hero_carousel setting (call outside transactions)
+function loadHeroCarouselCfg(PDO $pdo): array {
+    $default = ['enabled' => true, 'excluded_covers' => [], 'manual_images' => []];
+    try {
+        $pdo->exec('CREATE TABLE IF NOT EXISTS SITE_SETTING (
+            setting_key VARCHAR(64) PRIMARY KEY,
+            setting_value MEDIUMTEXT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        $st = $pdo->prepare('SELECT setting_value FROM SITE_SETTING WHERE setting_key = ?');
+        $st->execute(['hero_carousel']);
+        $json = $st->fetchColumn();
+        if (!is_string($json) || $json === '') return $default;
+        $decoded = json_decode($json, true);
+        return is_array($decoded) ? normalizeHeroCarouselCfg($decoded) : $default;
+    } catch (Throwable $e) {
+        return $default;
+    }
+}
+
+// Persist hero_carousel setting to SITE_SETTING
+function saveHeroCarouselCfg(PDO $pdo, array $cfg): array {
+    $clean = normalizeHeroCarouselCfg($cfg);
+    loadHeroCarouselCfg($pdo); // ensures table exists
+    $json = json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $pdo->prepare('INSERT INTO SITE_SETTING (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)')
+        ->execute(['hero_carousel', $json]);
+    return $clean;
+}
+
+// Build resolved hero_carousel payload (album covers minus excluded + manual additions)
+function buildHeroCarouselPayload(array $cfg, array $albums): array {
+    $albumCovers = [];
+    foreach ($albums as $alb) {
+        $cov = trim((string) ($alb['cover'] ?? ''));
+        if ($cov !== '' && !in_array($cov, $albumCovers, true)) $albumCovers[] = $cov;
+    }
+    $excludedSet = array_flip($cfg['excluded_covers']);
+    $images = [];
+    foreach ($albumCovers as $cov) {
+        if (!isset($excludedSet[$cov])) $images[] = $cov;
+    }
+    foreach ($cfg['manual_images'] as $m) {
+        if (!in_array($m, $images, true)) $images[] = $m;
+    }
+    return $cfg + ['album_covers' => $albumCovers, 'images' => $images];
+}
+
 // ---------------------------------------------------------------------------
 // STATIC MEDIA ROUTES
 // ---------------------------------------------------------------------------
@@ -540,6 +599,7 @@ try {
         ensureAlbumCoverColumn($pdo);
         $hasIsoCol   = ensureMetadataIsoColumn($pdo);
         $hasComments = ENABLE_COMMENTS ? ensureCommentsTable($pdo) : false;
+        $heroCfg     = loadHeroCarouselCfg($pdo);
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
         $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
@@ -575,7 +635,30 @@ try {
             $cover = !empty($alb['cover_url']) ? $alb['cover_url'] : ($ps[0]['url'] ?? null);
             $albums[] = ['id' => $aid, 'album_id' => $aid, 'name' => $alb['title'], 'title' => $alb['title'], 'category' => $alb['category_id'], 'category_id' => $alb['category_id'], 'location' => $alb['location'], 'sport' => $sport, 'date' => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null, 'event_date' => $alb['event_date'] !== null ? (int) $alb['event_date'] : null, 'tags' => $tagNames, 'cover' => $cover, 'photos' => $ps];
         }
-        jsonResponse(['collections' => $collections, 'categories' => $categories, 'albums' => $albums, 'comments_enabled' => ENABLE_COMMENTS]);
+        jsonResponse([
+            'collections'      => $collections,
+            'categories'       => $categories,
+            'albums'           => $albums,
+            'comments_enabled' => ENABLE_COMMENTS,
+            'hero_carousel'    => buildHeroCarouselPayload($heroCfg, $albums),
+        ]);
+    }
+
+    // GET/POST/PUT /api/hero-carousel — read or update home page background carousel config
+    if ($uri === '/api/hero-carousel' && in_array($method, ['GET', 'POST', 'PUT'], true)) {
+        if ($method !== 'GET') {
+            requireAdmin();
+            $cur = loadHeroCarouselCfg($pdo);
+            $b   = getJsonBody();
+            $next = [
+                'enabled'         => array_key_exists('enabled', $b) ? (bool) $b['enabled'] : $cur['enabled'],
+                'excluded_covers' => array_key_exists('excluded_covers', $b) ? $b['excluded_covers'] : $cur['excluded_covers'],
+                'manual_images'   => array_key_exists('manual_images', $b) ? $b['manual_images'] : $cur['manual_images'],
+            ];
+            $cfg = saveHeroCarouselCfg($pdo, $next);
+            jsonResponse(['ok' => true, 'hero_carousel' => $cfg]);
+        }
+        jsonResponse(['hero_carousel' => loadHeroCarouselCfg($pdo)]);
     }
 
     // GET /api/search — multi-table image search with filters and sorting
@@ -812,6 +895,16 @@ try {
                 $bn = basename(substr((string) $fp, 9));
                 @unlink(UPLOADS_DIR . DIRECTORY_SEPARATOR . $bn);
                 @unlink(THUMBS_DIR  . DIRECTORY_SEPARATOR . $bn);
+            }
+        }
+        // Keep hero_carousel references clean if deleted files were stored there
+        if ($files && ($ent === 'image' || $ent === 'album')) {
+            $heroCfg = loadHeroCarouselCfg($pdo);
+            $removedSet = array_flip($files);
+            $newExcluded = array_values(array_filter($heroCfg['excluded_covers'], static fn($u) => !isset($removedSet[$u])));
+            $newManual   = array_values(array_filter($heroCfg['manual_images'],   static fn($u) => !isset($removedSet[$u])));
+            if ($newExcluded !== $heroCfg['excluded_covers'] || $newManual !== $heroCfg['manual_images']) {
+                saveHeroCarouselCfg($pdo, ['enabled' => $heroCfg['enabled'], 'excluded_covers' => $newExcluded, 'manual_images' => $newManual]);
             }
         }
         jsonResponse(['ok' => true, 'rows_deleted' => $cnt]);

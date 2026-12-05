@@ -141,8 +141,11 @@
 
   <!-- HERO SECTION -->
   <section id="hero">
-    <!-- Layered background elements (gradient, grid, glow orbs) -->
-    <div class="hero-bg"></div>
+    <!-- Layered background elements (gradient or cover carousel, grid, glow orbs) -->
+    <div class="hero-bg" id="heroBg">
+      <div class="hero-carousel-track" id="heroCarouselTrack"></div>
+      <div class="hero-carousel-scrim"></div>
+    </div>
     <div class="hero-grid"></div>
     <div class="hero-circle hero-circle-1"></div>
     <div class="hero-circle hero-circle-2"></div>
@@ -157,6 +160,11 @@
         <a href="#contact" class="btn-secondary" onclick="setTimeout(()=>document.getElementById('contact').scrollIntoView({behavior:'smooth'}),50)">Get In Touch</a>
       </div>
     </div>
+
+    <!-- Admin-only button to configure the home page background carousel -->
+    <button type="button" class="hero-admin-btn" id="heroCarouselAdminBtn" data-admin-only="true" onclick="openHeroCarouselAdmin()">
+      Background Carousel
+    </button>
 
     <!-- Animated scroll prompt at the bottom of the hero -->
     <div class="hero-scroll">
@@ -297,14 +305,25 @@
             Whether you're looking to book a session, license an image, or just want to say hello — reach out and Aiden will get back to you as soon as possible.
           </p>
           <div class="contact-info-item">
-            <div class="contact-icon">📷</div>
+            <div class="contact-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="2" width="20" height="20" rx="5"/>
+                <circle cx="12" cy="12" r="4"/>
+                <circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
             <div class="contact-info-text">
               <strong>Instagram</strong>
               <span><a href="https://instagram.com/ajbphotographs" target="_blank">@ajbphotographs</a></span>
             </div>
           </div>
           <div class="contact-info-item">
-            <div class="contact-icon">✉️</div>
+            <div class="contact-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="5" width="18" height="14" rx="2"/>
+                <polyline points="3 7 12 13 21 7"/>
+              </svg>
+            </div>
             <div class="contact-info-text">
               <strong>Email</strong>
               <span><a href="mailto:contact.ajbphotography@gmail.com">contact.ajbphotography@gmail.com</a></span>
@@ -315,13 +334,6 @@
             <div class="contact-info-text">
               <strong>Location</strong>
               <span>Rolla, Missouri · Kansas City, KS</span>
-            </div>
-          </div>
-          <div class="contact-info-item">
-            <div class="contact-icon">🏆</div>
-            <div class="contact-info-text">
-              <strong>Specialties</strong>
-              <span>Sports, Automotive, Portraits, Environmental</span>
             </div>
           </div>
         </div>
@@ -386,8 +398,6 @@
       </div>
       <p class="section-label" id="cat-label">Category</p>
       <h1 class="section-title" id="cat-title">Category <em>Name</em></h1>
-      <!-- Sport filter tabs — only visible for the Sports category -->
-      <div class="sport-tabs" id="sportTabs" style="display:none;"></div>
     </div>
   </div>
 
@@ -395,8 +405,16 @@
     <div class="container">
       <div class="albums-toolbar">
         <span class="albums-count" id="albums-count">— albums</span>
-        <!-- New Album button — only visible to local network users -->
-        <button class="btn-primary btn-sm" style="padding:10px 22px;" onclick="openAdmin('album')">+ New Album</button>
+        <div class="albums-toolbar-right">
+          <!-- New Album button — positioned left of filters for admins -->
+          <button class="btn-primary btn-sm" data-admin-only="true" style="padding:10px 22px;" onclick="openAdmin('album')">+ New Album</button>
+          <div class="albums-filters" id="albumsFilters">
+            <span class="albums-filters-label">Filters</span>
+            <select class="form-select albums-filter-select" id="albumSportFilter" onchange="onAlbumFilterChange()" style="display:none;" aria-label="Filter by sport"></select>
+            <select class="form-select albums-filter-select" id="albumTagFilter" onchange="onAlbumFilterChange()" aria-label="Filter by tag"></select>
+            <button type="button" class="btn-sm btn-edit-album" id="clearAlbumFiltersBtn" onclick="clearAlbumFilters()" style="display:none;">Clear</button>
+          </div>
+        </div>
       </div>
       <!-- Album cards are injected here by renderAlbumsGrid() -->
       <div class="albums-grid" id="albumsGrid"></div>
@@ -426,7 +444,7 @@
         <!-- Add Photos button — only visible to local network users -->
         <button class="btn-primary btn-sm" style="padding:10px 22px;" onclick="openAdmin('photos')">+ Add Photos</button>
         <!-- Edit Album button — only visible to local network users -->
-        <button class="btn-sm btn-edit-album" onclick="openAdmin('edit')" style="padding:10px 22px;">✏️ Edit Album</button>
+        <button class="btn-sm btn-edit-album" onclick="openAdmin('edit')" style="padding:10px 22px;">Edit Album</button>
       </div>
     </div>
   </div>
@@ -479,7 +497,10 @@
         </button>
         <!-- Comments toggle button & count -->
         <button class="lightbox-action-btn" id="lightboxCommentToggle" type="button" onclick="toggleLightboxComments()">
-          💬 <span id="lightboxCommentCount">0</span>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span id="lightboxCommentCount">0</span>
         </button>
         <!-- Direct download link — href, download attribute, and count updated dynamically -->
         <a class="btn-download" id="lightboxDownload" download onclick="trackPhotoDownload()">
@@ -521,7 +542,7 @@
       <h2 class="admin-modal-title" id="adminTitle">Admin Panel</h2>
       <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
         <button type="button" class="btn-sm btn-share" id="syncExifBtn" onclick="backfillExistingExif(false)" title="Fill missing EXIF metadata across all albums">↻ Sync EXIF</button>
-        <button type="button" class="btn-sm btn-edit-album" id="forceExifBtn" onclick="backfillExistingExif(true)" title="Force re-extract and overwrite EXIF metadata on all albums">⚡ Force EXIF (All Albums)</button>
+        <button type="button" class="btn-sm btn-edit-album" id="forceExifBtn" onclick="backfillExistingExif(true)" title="Force re-extract and overwrite EXIF metadata on all albums">Force EXIF (All Albums)</button>
         <button class="admin-close" onclick="closeAdmin()">✕</button>
       </div>
     </div>
@@ -591,7 +612,9 @@
           <label class="form-label">Cover Photo</label>
           <div class="upload-zone" id="coverUploadZone" onclick="document.getElementById('coverInput').click()">
             <input type="file" id="coverInput" accept="image/*" onchange="handleCoverUpload(event)" style="display:none">
-            <div class="upload-zone-icon">🖼️</div>
+            <div class="upload-zone-icon" aria-hidden="true">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+            </div>
             <p class="upload-zone-text"><strong>Click to upload</strong> cover image</p>
             <p class="upload-zone-text" style="font-size:0.7rem;margin-top:4px;color:var(--muted)">JPG, PNG, WEBP</p>
           </div>
@@ -630,7 +653,9 @@
         <div id="photoTabUpload" style="margin-top:1rem;">
           <div class="upload-zone" onclick="document.getElementById('photosInput').click()">
             <input type="file" id="photosInput" accept="image/*" multiple onchange="handlePhotosUpload(event)" style="display:none">
-            <div class="upload-zone-icon">📷</div>
+            <div class="upload-zone-icon" aria-hidden="true">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+            </div>
             <p class="upload-zone-text"><strong>Click or drag</strong> to upload photos</p>
             <p class="upload-zone-text" style="font-size:0.7rem;margin-top:4px;color:var(--muted)">Multiple files supported · EXIF metadata extracted automatically</p>
           </div>
@@ -651,7 +676,9 @@
         <div id="photoTabJson" style="display:none;margin-top:1rem;">
           <div class="upload-zone" onclick="document.getElementById('jsonImportInput').click()">
             <input type="file" id="jsonImportInput" accept=".json,application/json" onchange="handleImportFileSelect('json', event)" style="display:none">
-            <div class="upload-zone-icon">📄</div>
+            <div class="upload-zone-icon" aria-hidden="true">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            </div>
             <p class="upload-zone-text"><strong>Click to select</strong> a JSON file</p>
             <p class="upload-zone-text" id="jsonImportFileName" style="font-size:0.72rem;margin-top:4px;color:var(--muted)">No file selected</p>
           </div>
@@ -668,7 +695,9 @@
         <div id="photoTabCsv" style="display:none;margin-top:1rem;">
           <div class="upload-zone" onclick="document.getElementById('csvImportInput').click()">
             <input type="file" id="csvImportInput" accept=".csv,text/csv" onchange="handleImportFileSelect('csv', event)" style="display:none">
-            <div class="upload-zone-icon">📊</div>
+            <div class="upload-zone-icon" aria-hidden="true">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
+            </div>
             <p class="upload-zone-text"><strong>Click to select</strong> a CSV file</p>
             <p class="upload-zone-text" id="csvImportFileName" style="font-size:0.72rem;margin-top:4px;color:var(--muted)">No file selected</p>
           </div>
@@ -684,7 +713,7 @@
         <!-- SUB-TAB: Lightroom — instructions for importing from Adobe Lightroom Web -->
         <div id="photoTabLightroom" style="display:none;margin-top:1rem;">
           <div class="lightroom-hint">
-            <strong>📱 How to import from Lightroom</strong>
+            <strong>How to import from Lightroom</strong>
             Lightroom Web share links don't expose a public API, but you can still import quickly:<br><br>
             1. Open your Lightroom Web shared album in a browser.<br>
             2. Right-click each photo → "Copy image address" and paste the URLs in the <strong>Paste URLs</strong> tab.<br>
@@ -789,7 +818,9 @@
             <label class="form-label">Add More Photos</label>
             <div class="upload-zone" onclick="document.getElementById('editMorePhotosInput').click()">
               <input type="file" id="editMorePhotosInput" accept="image/*" multiple onchange="handleEditMorePhotos(event)" style="display:none">
-              <div class="upload-zone-icon" style="font-size:1.4rem;">📷</div>
+              <div class="upload-zone-icon" style="font-size:1.4rem;" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              </div>
               <p class="upload-zone-text"><strong>Click</strong> to upload more photos</p>
             </div>
             <div class="upload-preview" id="editUploadPreview"></div>
@@ -798,7 +829,7 @@
           <!-- Save / Delete row -->
           <div style="display:flex;gap:0.75rem;margin-top:0.5rem;">
             <button class="btn-primary" style="flex:1;padding:14px;" onclick="saveAlbumEdits()">Save Changes</button>
-            <button class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">🗑 Delete</button>
+            <button class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">Delete</button>
           </div>
 
         </div><!-- end #editAlbumFields -->
@@ -809,8 +840,62 @@
 </div><!-- end #adminPanel -->
 
 
+<!-- =============================================================================
+     HOME BACKGROUND CAROUSEL ADMIN MODAL
+     Admin-only modal on the home page to toggle the hero background carousel,
+     manually upload/add images, and remove/restore album cover images.
+============================================================================= -->
+<div class="admin-panel" id="heroCarouselModal">
+  <div class="admin-modal">
+    <div class="admin-modal-header">
+      <h2 class="admin-modal-title">Home Background Carousel</h2>
+      <button class="admin-close" onclick="closeHeroCarouselAdmin()">✕</button>
+    </div>
+    <div class="admin-body">
+      <div class="hero-carousel-toggle-row">
+        <div>
+          <strong style="display:block;font-size:0.9rem;color:var(--charcoal);">Enable Background Carousel</strong>
+          <span style="font-size:0.75rem;color:var(--muted);">When off, the original cyan gradient background is shown.</span>
+        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="heroCarouselEnabledToggle" onchange="toggleHeroCarouselFeature(this.checked)">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">Manually Add Image</label>
+        <div class="upload-zone" style="padding:1.25rem;" onclick="document.getElementById('heroCarouselFileInput').click()">
+          <input type="file" id="heroCarouselFileInput" accept="image/*" multiple onchange="addHeroCarouselFiles(event)" style="display:none">
+          <p class="upload-zone-text"><strong>Click to upload</strong> image(s) to the carousel</p>
+        </div>
+        <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+          <input type="url" class="form-input" id="heroCarouselUrlInput" placeholder="Or paste image URL (https://...)">
+          <button type="button" class="btn-primary btn-sm" style="padding:10px 18px;white-space:nowrap;" onclick="addHeroCarouselUrl()">Add URL</button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">Active Carousel Images <span id="heroCarouselCount" style="color:var(--muted);font-weight:400;"></span></label>
+        <div class="edit-photos-grid" id="heroCarouselAdminGrid"></div>
+      </div>
+
+      <div class="form-group" id="heroCarouselExcludedWrap" style="display:none;margin-bottom:0;">
+        <label class="form-label">Removed Album Covers</label>
+        <div class="edit-photos-grid" id="heroCarouselExcludedGrid"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
 <!-- Floating admin gear button — hidden for external visitors by JS init -->
-<button class="admin-btn-float" onclick="openAdmin('album')" title="Admin: Add Albums & Photos">⚙</button>
+<button class="admin-btn-float" onclick="openAdmin('album')" title="Admin: Add Albums & Photos" aria-label="Open Admin Panel">
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="3"></circle>
+    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+  </svg>
+</button>
 
 <!-- Toast notification element — shown/hidden by showToast() -->
 <div class="toast" id="toast"></div>
