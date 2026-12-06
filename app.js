@@ -64,9 +64,10 @@ let currentTagFilter = 'All';
 /** Current sort mode for the album photo grid (default: timestamp taken) */
 let currentAlbumSort = 'date_taken_asc';
 
-/** Home background carousel timer & active slide index */
-let heroCarouselTimer = null;
-let heroCarouselIndex = 0;
+/** Home background carousel timer, active slide index, and viewport orientation tracker */
+let heroCarouselTimer      = null;
+let heroCarouselIndex      = 0;
+let heroCarouselOrientMode = null;
 
 /** Minimal monochrome SVG icons used in place of emojis */
 const CAMERA_ICON_SVG  = '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
@@ -1137,7 +1138,16 @@ async function backfillExistingExif(force = false) {
 // HOME BACKGROUND CAROUSEL & ADMIN MODAL
 // -----------------------------------------------------------------------------
 
-/** Renders the home page background carousel from db.hero_carousel (or restores gradient). */
+/** Returns true when the viewport is portrait (height > width). */
+function isHeroPortraitViewport() {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(orientation: portrait)');
+    if (mq && typeof mq.matches === 'boolean') return mq.matches;
+  }
+  return (window.innerHeight || 0) > (window.innerWidth || 0);
+}
+
+/** Renders the home page background carousel (landscape on desktop, portrait-tagged on vertical screens). */
 function renderHeroCarousel() {
   const hero  = document.getElementById('hero');
   const track = document.getElementById('heroCarouselTrack');
@@ -1148,10 +1158,17 @@ function renderHeroCarousel() {
     heroCarouselTimer = null;
   }
 
-  const cfg    = db.hero_carousel || {};
-  const images = Array.isArray(cfg.images) ? cfg.images : [];
+  const portrait = isHeroPortraitViewport();
+  heroCarouselOrientMode = portrait ? 'portrait' : 'landscape';
+  hero.classList.toggle('hero--portrait', portrait);
+  hero.classList.toggle('hero--landscape', !portrait);
 
-  if (!cfg.enabled || images.length === 0) {
+  const cfg    = db.hero_carousel || {};
+  const list   = portrait
+    ? (Array.isArray(cfg.portrait_images) ? cfg.portrait_images : [])
+    : (Array.isArray(cfg.landscape_images) ? cfg.landscape_images : (Array.isArray(cfg.images) ? cfg.images : []));
+
+  if (!cfg.enabled || list.length === 0) {
     hero.classList.remove('hero--carousel');
     track.innerHTML = '';
     return;
@@ -1159,11 +1176,11 @@ function renderHeroCarousel() {
 
   hero.classList.add('hero--carousel');
   heroCarouselIndex = 0;
-  track.innerHTML = images.map((url, idx) =>
+  track.innerHTML = list.map((url, idx) =>
     `<div class="hero-carousel-slide ${idx === 0 ? 'active' : ''}" style="background-image:url('${escapeHtml(url)}')"></div>`
   ).join('');
 
-  if (images.length > 1) {
+  if (list.length > 1) {
     heroCarouselTimer = setInterval(() => {
       const slides = track.querySelectorAll('.hero-carousel-slide');
       if (slides.length < 2) return;
@@ -1174,13 +1191,53 @@ function renderHeroCarousel() {
   }
 }
 
-/** Opens the home background carousel admin modal. */
+/** Re-renders carousel slides live when viewport crosses between landscape and portrait. */
+function handleHeroOrientationChange() {
+  const nextMode = isHeroPortraitViewport() ? 'portrait' : 'landscape';
+  if (nextMode !== heroCarouselOrientMode) {
+    renderHeroCarousel();
+  }
+}
+if (typeof window !== 'undefined') {
+  if (typeof window.matchMedia === 'function') {
+    const mqPortrait = window.matchMedia('(orientation: portrait)');
+    if (mqPortrait?.addEventListener) mqPortrait.addEventListener('change', handleHeroOrientationChange);
+    else if (mqPortrait?.addListener) mqPortrait.addListener(handleHeroOrientationChange);
+  }
+  window.addEventListener('resize', handleHeroOrientationChange);
+}
+
+/** Sends an update action to /api/hero-carousel and refreshes local DB & UI. */
+async function sendHeroCarouselAction(payload) {
+  const res = await fetch('/api/hero-carousel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showToast(data.error || `Carousel update failed (${res.status}).`);
+    return false;
+  }
+  if (data.hero_carousel) db.hero_carousel = data.hero_carousel;
+  renderHeroCarousel();
+  await loadDb();
+  renderHeroCarouselAdminModal();
+  return true;
+}
+
+/** Opens the home background carousel admin modal cleanly and refreshes data if needed. */
 function openHeroCarouselAdmin() {
   const modal = document.getElementById('heroCarouselModal');
   if (!modal) return;
-  renderHeroCarouselAdminModal();
   modal.classList.add('open');
   document.body.style.overflow = 'hidden';
+  renderHeroCarouselAdminModal();
+  if (!db.hero_carousel) {
+    loadDb().then(() => {
+      if (modal.classList.contains('open')) renderHeroCarouselAdminModal();
+    }).catch(() => {});
+  }
 }
 
 /** Closes the home background carousel admin modal. */
@@ -1191,108 +1248,226 @@ function closeHeroCarouselAdmin() {
   document.body.style.overflow = '';
 }
 
-/** Populates the Home Background Carousel admin modal UI from db.hero_carousel. */
-function renderHeroCarouselAdminModal() {
-  const cfg      = db.hero_carousel || { enabled: true, excluded_covers: [], manual_images: [], album_covers: [], images: [] };
-  const toggle   = document.getElementById('heroCarouselEnabledToggle');
-  const countEl  = document.getElementById('heroCarouselCount');
-  const grid     = document.getElementById('heroCarouselAdminGrid');
-  const exWrap   = document.getElementById('heroCarouselExcludedWrap');
-  const exGrid   = document.getElementById('heroCarouselExcludedGrid');
+/** Builds a compact role switcher HTML snippet for a carousel slide or picker card. */
+function buildHeroCardRoleButtons(opts) {
+  const { source, id, url, currentRole, isCover, viewMode } = opts;
+  const safeId  = escapeHtml(id || '');
+  const safeUrl = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const eff     = currentRole || '';
+  const btn = (roleVal, label) => {
+    const active = eff === roleVal;
+    return `<button type="button" class="hero-role-btn ${active ? 'active' : ''}" data-source="${source}" data-id="${safeId}" data-url="${safeUrl}" onclick="setHeroCarouselItemTag(this.dataset.source, this.dataset.id, this.dataset.url, '${roleVal}')">${label}</button>`;
+  };
+  const offRole  = isCover ? 'excluded' : 'none';
+  const offLabel = isCover ? 'Exclude' : 'Off';
+  if (viewMode === 'picker') {
+    return [btn('landscape', 'Landscape'), btn('portrait', 'Portrait'), btn('both', 'Both'), btn(offRole, offLabel)].join('');
+  }
+  return [btn('landscape', 'L'), btn('portrait', 'P'), btn('both', 'Both')].join('');
+}
 
+/** Renders an active carousel grid (Desktop Landscape OR Mobile Portrait). */
+function renderHeroSlideListGrid(gridEl, countEl, items, viewKey, emptyMsg) {
+  if (countEl) countEl.textContent = `(${items.length})`;
+  if (!gridEl) return;
+  if (!items.length) {
+    gridEl.innerHTML = `<p style="color:var(--muted);font-size:0.78rem;grid-column:1/-1;padding:0.4rem 0;">${escapeHtml(emptyMsg)}</p>`;
+    return;
+  }
+  gridEl.innerHTML = items.map(item => {
+    const url     = typeof item === 'string' ? item : item.url;
+    const source  = typeof item === 'string' ? 'cover' : (item.source || 'cover');
+    const role    = typeof item === 'string' ? viewKey : (item.role || viewKey);
+    const id      = source === 'photo' ? (item.image_id || '') : (item.album_id || '');
+    const orient  = typeof item === 'object' && item.orientation ? (item.orientation === 'portrait' ? 'Portrait' : 'Landscape') : '';
+    const srcTag  = source === 'manual' ? 'Custom' : (source === 'photo' ? 'Photo' : 'Cover');
+    const safeUrl = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const safeId  = escapeHtml(id);
+    const title   = item.album_name ? `${item.album_name} (${srcTag})` : srcTag;
+    return `
+      <div class="hero-card" title="${escapeHtml(title)}">
+        <img src="${getThumbUrl(url)}" alt="">
+        <span class="hero-orient-badge">${orient ? `${srcTag} · ${orient}` : srcTag}</span>
+        <button type="button" class="hero-card-remove"
+                data-source="${source}" data-id="${safeId}" data-url="${safeUrl}" data-role="${escapeHtml(role)}"
+                onclick="removeHeroCarouselSlide(this.dataset.source, this.dataset.id, this.dataset.url, this.dataset.role, '${viewKey}')"
+                title="Remove from ${viewKey}">✕</button>
+        <div class="hero-card-meta">
+          ${buildHeroCardRoleButtons({ source, id, url, currentRole: role, isCover: source === 'cover', viewMode: 'slide' })}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+/** Populates the Home Background Carousel admin modal UI from db.hero_carousel & db.albums. */
+function renderHeroCarouselAdminModal() {
+  const cfg    = db.hero_carousel || { enabled: true, excluded_covers: [], manual_items: [], landscape_items: [], portrait_items: [], excluded_items: [] };
+  const toggle = document.getElementById('heroCarouselEnabledToggle');
   if (toggle) toggle.checked = cfg.enabled !== false;
 
-  const images    = cfg.images || [];
-  const manualSet = new Set(cfg.manual_images || []);
-  if (countEl) countEl.textContent = `(${images.length})`;
+  const landscapeItems = Array.isArray(cfg.landscape_items)
+    ? cfg.landscape_items
+    : (cfg.images || []).map(u => ({ url: u, source: 'cover', role: 'landscape' }));
+  const portraitItems = Array.isArray(cfg.portrait_items) ? cfg.portrait_items : [];
 
-  if (grid) {
-    grid.innerHTML = images.length === 0
-      ? '<p style="color:var(--muted);font-size:0.8rem;">No images in carousel.</p>'
-      : images.map(url => {
-          const isManual = manualSet.has(url);
-          const safeUrl  = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-          return `
-            <div class="edit-photo-item" style="position:relative;">
-              <img src="${getThumbUrl(url)}" alt="" style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--border);">
-              <span class="edit-photo-badge">${isManual ? 'Custom' : 'Cover'}</span>
-              <button type="button" data-url="${safeUrl}"
-                      onclick="removeHeroCarouselImage(this.dataset.url, ${isManual})"
-                      style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,0.75);border:none;color:#fff;border-radius:50%;width:20px;height:20px;font-size:0.65rem;cursor:pointer;line-height:1;"
-                      title="Remove from carousel">✕</button>
-            </div>`;
-        }).join('');
+  renderHeroSlideListGrid(
+    document.getElementById('heroCarouselLandscapeGrid'),
+    document.getElementById('heroCarouselLandscapeCount'),
+    landscapeItems,
+    'landscape',
+    'No desktop landscape images active yet.'
+  );
+  renderHeroSlideListGrid(
+    document.getElementById('heroCarouselPortraitGrid'),
+    document.getElementById('heroCarouselPortraitCount'),
+    portraitItems,
+    'portrait',
+    'No portrait images tagged yet. Mobile/portrait view shows the cyan gradient until you assign Portrait below.'
+  );
+
+  // Populate database photo/cover picker dropdown
+  const pickerSel = document.getElementById('heroPickerAlbumSelect');
+  if (pickerSel) {
+    const prevVal = pickerSel.value || '__covers__';
+    const opts = ['<option value="__covers__">All Album Covers</option>']
+      .concat((db.albums || []).map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${(a.photos || []).length})</option>`));
+    pickerSel.innerHTML = opts.join('');
+    pickerSel.value = (prevVal === '__covers__' || (db.albums || []).some(a => a.id === prevVal)) ? prevVal : '__covers__';
   }
+  renderHeroCarouselPicker();
 
-  const excluded = cfg.excluded_covers || [];
+  const excluded = Array.isArray(cfg.excluded_items) ? cfg.excluded_items : (cfg.excluded_covers || []).map(u => ({ url: u, album_id: '', source: 'cover' }));
+  const exWrap   = document.getElementById('heroCarouselExcludedWrap');
+  const exGrid   = document.getElementById('heroCarouselExcludedGrid');
   if (exWrap && exGrid) {
     exWrap.style.display = excluded.length ? 'block' : 'none';
-    exGrid.innerHTML = excluded.map(url => {
+    exGrid.innerHTML = excluded.map(item => {
+      const url     = typeof item === 'string' ? item : item.url;
+      const albId   = typeof item === 'string' ? '' : (item.album_id || '');
       const safeUrl = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
       return `
-        <div class="edit-photo-item" style="position:relative;opacity:0.75;">
-          <img src="${getThumbUrl(url)}" alt="" style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--border);">
-          <button type="button" data-url="${safeUrl}"
-                  onclick="restoreHeroCarouselCover(this.dataset.url)"
-                  style="position:absolute;inset:auto 4px 4px 4px;background:var(--cyan);border:none;color:var(--charcoal);border-radius:4px;padding:2px 4px;font-size:0.62rem;font-weight:600;cursor:pointer;">Restore</button>
+        <div class="hero-card" style="opacity:0.8;">
+          <img src="${getThumbUrl(url)}" alt="">
+          <button type="button" data-id="${escapeHtml(albId)}" data-url="${safeUrl}"
+                  onclick="restoreHeroCarouselCover(this.dataset.id, this.dataset.url)"
+                  style="width:100%;background:var(--cyan);border:none;color:var(--charcoal);padding:4px;font-size:0.65rem;font-weight:600;cursor:pointer;">Restore Cover</button>
         </div>`;
     }).join('');
   }
 }
 
-/** Saves updated hero_carousel config to MariaDB and refreshes UI. */
-async function saveHeroCarouselConfig(patch) {
-  const cur  = db.hero_carousel || { enabled: true, excluded_covers: [], manual_images: [] };
-  const body = {
-    enabled:         patch.enabled ?? cur.enabled ?? true,
-    excluded_covers: patch.excluded_covers ?? cur.excluded_covers ?? [],
-    manual_images:   patch.manual_images ?? cur.manual_images ?? [],
-  };
-  const res  = await fetch('/api/hero-carousel', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) { showToast(data.error || 'Failed to update carousel.'); return false; }
-  await loadDb();
-  renderHeroCarouselAdminModal();
-  return true;
+/** Renders covers or album photos inside the Database Tag Picker in #heroCarouselModal. */
+function renderHeroCarouselPicker() {
+  const grid = document.getElementById('heroCarouselPickerGrid');
+  const sel  = document.getElementById('heroPickerAlbumSelect');
+  if (!grid || !sel) return;
+  const val = sel.value || '__covers__';
+
+  if (val === '__covers__') {
+    const covers = (db.hero_carousel?.all_covers) || (db.albums || []).filter(a => a.cover).map(a => ({
+      url: a.cover, album_id: a.id, album_name: a.name, image_id: null, orientation: a.cover_orientation, hero_tag: a.hero_tag
+    }));
+    if (!covers.length) {
+      grid.innerHTML = '<p style="color:var(--muted);font-size:0.78rem;grid-column:1/-1;">No album covers available yet.</p>';
+      return;
+    }
+    grid.innerHTML = covers.map(c => {
+      const orient = c.orientation === 'portrait' ? 'Portrait' : (c.orientation === 'landscape' ? 'Landscape' : 'Cover');
+      const role   = c.hero_tag || (c.orientation === 'portrait' ? 'none' : 'landscape');
+      return `
+        <div class="hero-card" title="${escapeHtml(c.album_name || '')}">
+          <img src="${getThumbUrl(c.url)}" alt="">
+          <span class="hero-orient-badge">${orient}</span>
+          <div class="hero-card-meta">
+            ${buildHeroCardRoleButtons({ source: 'cover', id: c.album_id, url: c.url, currentRole: role, isCover: true, viewMode: 'picker' })}
+          </div>
+        </div>`;
+    }).join('');
+    return;
+  }
+
+  const album  = (db.albums || []).find(a => a.id === val);
+  const photos = album?.photos || [];
+  if (!photos.length) {
+    grid.innerHTML = '<p style="color:var(--muted);font-size:0.78rem;grid-column:1/-1;">No photos in this album yet.</p>';
+    return;
+  }
+  grid.innerHTML = photos.map(p => {
+    const orient = p.orientation === 'portrait' ? 'Portrait' : (p.orientation === 'landscape' ? 'Landscape' : 'Photo');
+    const role   = p.hero_tag || 'none';
+    return `
+      <div class="hero-card" title="${escapeHtml(p.file_name || '')}">
+        <img src="${getThumbUrl(p.url)}" alt="">
+        <span class="hero-orient-badge">${orient}</span>
+        <div class="hero-card-meta">
+          ${buildHeroCardRoleButtons({ source: 'photo', id: p.id, url: p.url, currentRole: role, isCover: false, viewMode: 'picker' })}
+        </div>
+      </div>`;
+  }).join('');
 }
 
-/** Toggles the home background carousel on or off. */
+/** Toggles the home background carousel on or off in MariaDB. */
 async function toggleHeroCarouselFeature(enabled) {
-  if (await saveHeroCarouselConfig({ enabled })) {
-    showToast(`Home background carousel ${enabled ? 'enabled' : 'disabled'}.`);
+  const toggle = document.getElementById('heroCarouselEnabledToggle');
+  const ok = await sendHeroCarouselAction({ action: 'toggle', enabled: !!enabled });
+  if (!ok) {
+    if (toggle) toggle.checked = !enabled;
+    return;
+  }
+  showToast(`Home background carousel ${enabled ? 'enabled' : 'disabled'}.`);
+}
+
+/** Assigns a DB carousel orientation tag ('landscape' | 'portrait' | 'both' | 'excluded' | 'none') to a cover, photo, or custom slide. */
+async function setHeroCarouselItemTag(source, id, url, role) {
+  let ok = false;
+  if (source === 'manual') {
+    ok = await sendHeroCarouselAction({ action: 'set_manual_role', url, role });
+  } else if (source === 'photo' && id) {
+    ok = await sendHeroCarouselAction({ action: 'set_image_role', image_id: id, role });
+  } else if (id) {
+    ok = await sendHeroCarouselAction({ action: 'set_album_role', album_id: id, url, role });
+  }
+  if (ok) {
+    const label = role === 'excluded' ? 'excluded' : (role === 'none' ? 'removed from carousel' : `tagged for ${role}`);
+    showToast(`Carousel image ${label}.`);
   }
 }
 
-/** Removes an album cover (excludes it) or custom image from the home carousel. */
-async function removeHeroCarouselImage(url, isManual) {
-  const cur = db.hero_carousel || { excluded_covers: [], manual_images: [] };
-  const manual   = (cur.manual_images || []).filter(u => u !== url);
-  const excluded = [...(cur.excluded_covers || [])];
-  if (!isManual && !excluded.includes(url)) excluded.push(url);
-  if (await saveHeroCarouselConfig({ excluded_covers: excluded, manual_images: manual })) {
-    showToast('Removed from carousel.');
+/** Removes a slide from the clicked orientation list (or downgrades 'both' to the remaining orientation). */
+async function removeHeroCarouselSlide(source, id, url, currentRole, viewKey) {
+  if (currentRole === 'both') {
+    const nextRole = viewKey === 'portrait' ? 'landscape' : 'portrait';
+    await setHeroCarouselItemTag(source, id, url, nextRole);
+    return;
   }
+  if (source === 'manual') {
+    if (await sendHeroCarouselAction({ action: 'remove_manual', url })) showToast('Custom image removed.');
+    return;
+  }
+  if (source === 'cover' && viewKey === 'portrait') {
+    await setHeroCarouselItemTag('cover', id, url, 'default');
+    return;
+  }
+  await setHeroCarouselItemTag(source, id, url, source === 'cover' ? 'excluded' : 'none');
 }
 
-/** Restores a previously removed album cover back into the home carousel. */
-async function restoreHeroCarouselCover(url) {
-  const cur = db.hero_carousel || { excluded_covers: [] };
-  const excluded = (cur.excluded_covers || []).filter(u => u !== url);
-  if (await saveHeroCarouselConfig({ excluded_covers: excluded })) {
+/** Restores a previously excluded album cover back into the carousel. */
+async function restoreHeroCarouselCover(albumId, url) {
+  const payload = albumId
+    ? { action: 'set_album_role', album_id: albumId, url, role: 'default' }
+    : { excluded_covers: (db.hero_carousel?.excluded_covers || []).filter(u => u !== url) };
+  if (await sendHeroCarouselAction(payload)) {
     showToast('Cover restored to carousel.');
   }
 }
 
-/** Uploads one or more images and appends them manually to the home carousel. */
+/** Uploads one or more images and adds them directly to the home carousel with chosen/auto orientation tag. */
 async function addHeroCarouselFiles(e) {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
-  const cur    = db.hero_carousel || { excluded_covers: [], manual_images: [] };
-  const manual = [...(cur.manual_images || [])];
+  const roleSel = document.getElementById('heroCarouselAddRole');
+  const reqRole = roleSel ? roleSel.value : 'auto';
+  let added = 0;
 
   for (const file of files) {
     const formData = new FormData();
@@ -1300,26 +1475,26 @@ async function addHeroCarouselFiles(e) {
     const res  = await fetch('/api/upload', { method: 'POST', body: formData });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.urls?.length) { showToast(data.error || 'Upload failed.'); continue; }
-    for (const u of data.urls) {
-      if (!manual.includes(u)) manual.push(u);
+    const uploadedMeta = data.uploaded || [];
+    for (let i = 0; i < data.urls.length; i++) {
+      const u = data.urls[i];
+      const detected = uploadedMeta[i]?.orientation || 'landscape';
+      const finalRole = reqRole === 'auto' ? detected : reqRole;
+      if (await sendHeroCarouselAction({ action: 'add_manual', url: u, role: finalRole })) added++;
     }
   }
   e.target.value = '';
-  if (await saveHeroCarouselConfig({ manual_images: manual })) {
-    showToast('Added image(s) to carousel!');
-  }
+  if (added > 0) showToast(`Added ${added} image${added !== 1 ? 's' : ''} to carousel!`);
 }
 
-/** Manually adds an image URL to the home background carousel. */
+/** Manually adds an image URL to the home background carousel with chosen orientation tag. */
 async function addHeroCarouselUrl() {
   const input = document.getElementById('heroCarouselUrlInput');
   const url   = input ? input.value.trim() : '';
   if (!url) { showToast('Enter an image URL.'); return; }
-  const cur      = db.hero_carousel || { excluded_covers: [], manual_images: [] };
-  const manual   = [...(cur.manual_images || [])];
-  const excluded = (cur.excluded_covers || []).filter(u => u !== url);
-  if (!manual.includes(url)) manual.push(url);
-  if (await saveHeroCarouselConfig({ excluded_covers: excluded, manual_images: manual })) {
+  const roleSel = document.getElementById('heroCarouselAddRole');
+  const role    = roleSel ? roleSel.value : 'landscape';
+  if (await sendHeroCarouselAction({ action: 'add_manual', url, role: role === 'auto' ? 'landscape' : role })) {
     if (input) input.value = '';
     showToast('Image URL added to carousel!');
   }
@@ -1645,16 +1820,34 @@ function renderEditPhotosGrid(album) {
   grid.innerHTML = photos.map(p => {
     const isCover = p.url === pendingEditCoverUrl;
     const safeUrl = (p.url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const role    = p.hero_tag || '';
+    const isL  = role === 'landscape' || role === 'both';
+    const isP  = role === 'portrait'  || role === 'both';
+    const nextL = isL ? (isP ? 'portrait' : 'none') : (isP ? 'both' : 'landscape');
+    const nextP = isP ? (isL ? 'landscape' : 'none') : (isL ? 'both' : 'portrait');
     return `
       <div class="edit-photo-item" id="edit-photo-${p.id}" style="position:relative;">
         <img src="${getThumbUrl(p.url)}" alt="" data-url="${safeUrl}"
              style="width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid ${isCover ? 'var(--cyan)' : 'var(--border)'};cursor:pointer;"
              onclick="setEditCover('${album.id}', this.dataset.url)">
         ${isCover ? '<span class="edit-photo-badge">Cover</span>' : ''}
-        <button onclick="removePhotoFromAlbum('${album.id}','${p.id}')"
+        <button type="button" onclick="removePhotoFromAlbum('${album.id}','${p.id}')"
                 style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,0.7);border:none;color:#fff;border-radius:50%;width:20px;height:20px;font-size:0.65rem;cursor:pointer;line-height:1;">✕</button>
+        <div class="edit-photo-role-bar">
+          <button type="button" class="hero-role-btn ${isL ? 'active' : ''}" onclick="event.stopPropagation();setPhotoHeroTagInEdit('${album.id}','${p.id}','${nextL}')" title="Toggle Desktop Landscape carousel">L</button>
+          <button type="button" class="hero-role-btn ${isP ? 'active' : ''}" onclick="event.stopPropagation();setPhotoHeroTagInEdit('${album.id}','${p.id}','${nextP}')" title="Toggle Mobile Portrait carousel">P</button>
+        </div>
       </div>`;
   }).join('');
+}
+
+/** Toggles a photo's home carousel orientation tag directly from the Edit Album tab. */
+async function setPhotoHeroTagInEdit(albumId, photoId, role) {
+  if (await sendHeroCarouselAction({ action: 'set_image_role', image_id: photoId, role })) {
+    const updated = db.albums.find(a => a.id === albumId);
+    if (updated) renderEditPhotosGrid(updated);
+    showToast(role === 'none' ? 'Carousel tag cleared.' : `Tagged for ${role} home carousel.`);
+  }
 }
 
 /**
@@ -1763,16 +1956,19 @@ async function saveAlbumEdits() {
 
   const title    = document.getElementById('editAlbumName').value.trim() || album.name;
   const category = document.getElementById('editAlbumCategory').value;
+  const sport    = category === 'sports' ? (document.getElementById('editAlbumSport')?.value || null) : null;
   const date     = document.getElementById('editAlbumDate').value || null;
+  const tagsRaw  = document.getElementById('editAlbumTags')?.value || '';
+  const tags     = tagsRaw.split(',').map(t => t.trim()).filter(Boolean);
 
-  const fields = { title, category_id: category, event_date: date };
+  const fields = { title, category_id: category, event_date: date, sport, tags };
   if (pendingEditCoverChanged) {
     fields.cover_url = pendingEditCoverUrl;
   }
 
   const res = await fetch('/api/edit', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify({
       entity: 'album',
       id: album.id,

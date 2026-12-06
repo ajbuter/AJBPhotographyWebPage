@@ -541,6 +541,7 @@
     <div class="admin-modal-header" style="gap:0.75rem;flex-wrap:wrap;">
       <h2 class="admin-modal-title" id="adminTitle">Admin Panel</h2>
       <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <button type="button" class="btn-sm btn-edit-album" onclick="closeAdmin(); openHeroCarouselAdmin();" title="Configure Home Page Background Carousel">Home Carousel</button>
         <button type="button" class="btn-sm btn-share" id="syncExifBtn" onclick="backfillExistingExif(false)" title="Fill missing EXIF metadata across all albums">↻ Sync EXIF</button>
         <button type="button" class="btn-sm btn-edit-album" id="forceExifBtn" onclick="backfillExistingExif(true)" title="Force re-extract and overwrite EXIF metadata on all albums">Force EXIF (All Albums)</button>
         <button class="admin-close" onclick="closeAdmin()">✕</button>
@@ -843,19 +844,20 @@
 <!-- =============================================================================
      HOME BACKGROUND CAROUSEL ADMIN MODAL
      Admin-only modal on the home page to toggle the hero background carousel,
+     assign Desktop (Landscape) vs Mobile (Portrait) tags in the database,
      manually upload/add images, and remove/restore album cover images.
 ============================================================================= -->
 <div class="admin-panel" id="heroCarouselModal">
-  <div class="admin-modal">
+  <div class="admin-modal admin-modal--wide">
     <div class="admin-modal-header">
       <h2 class="admin-modal-title">Home Background Carousel</h2>
-      <button class="admin-close" onclick="closeHeroCarouselAdmin()">✕</button>
+      <button type="button" class="admin-close" onclick="closeHeroCarouselAdmin()">✕</button>
     </div>
     <div class="admin-body">
       <div class="hero-carousel-toggle-row">
         <div>
           <strong style="display:block;font-size:0.9rem;color:var(--charcoal);">Enable Background Carousel</strong>
-          <span style="font-size:0.75rem;color:var(--muted);">When off, the original cyan gradient background is shown.</span>
+          <span style="font-size:0.75rem;color:var(--muted);">Horizontal covers/images show on desktop landscape; tagged portrait images show on portrait/mobile screens. When off, the cyan gradient is shown.</span>
         </div>
         <label class="toggle-switch">
           <input type="checkbox" id="heroCarouselEnabledToggle" onchange="toggleHeroCarouselFeature(this.checked)">
@@ -863,25 +865,48 @@
         </label>
       </div>
 
-      <div class="form-group">
-        <label class="form-label">Manually Add Image</label>
-        <div class="upload-zone" style="padding:1.25rem;" onclick="document.getElementById('heroCarouselFileInput').click()">
-          <input type="file" id="heroCarouselFileInput" accept="image/*" multiple onchange="addHeroCarouselFiles(event)" style="display:none">
-          <p class="upload-zone-text"><strong>Click to upload</strong> image(s) to the carousel</p>
+      <div class="hero-admin-split">
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">Desktop / Landscape Slides <span id="heroCarouselLandscapeCount" style="color:var(--muted);font-weight:400;"></span></label>
+          <div class="edit-photos-grid hero-carousel-grid" id="heroCarouselLandscapeGrid"></div>
         </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">Portrait / Mobile Slides <span id="heroCarouselPortraitCount" style="color:var(--muted);font-weight:400;"></span></label>
+          <div class="edit-photos-grid hero-carousel-grid" id="heroCarouselPortraitGrid"></div>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-top:1.25rem;padding-top:1.25rem;border-top:1px solid var(--border);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.6rem;">
+          <label class="form-label" style="margin-bottom:0;">Assign Tags to Database Covers &amp; Photos</label>
+          <select class="form-select" id="heroPickerAlbumSelect" onchange="renderHeroCarouselPicker()" style="width:auto;min-width:210px;padding:6px 10px;font-size:0.8rem;"></select>
+        </div>
+        <p style="font-size:0.74rem;color:var(--muted);margin-bottom:0.65rem;">Tag any cover or album photo for Desktop Landscape, Portrait, or Both. Portrait photos are automatically skipped on wide desktop screens unless explicitly tagged Landscape.</p>
+        <div class="edit-photos-grid hero-carousel-picker-grid" id="heroCarouselPickerGrid"></div>
+      </div>
+
+      <div class="form-group" style="margin-top:1.25rem;padding-top:1.25rem;border-top:1px solid var(--border);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.6rem;">
+          <label class="form-label" style="margin-bottom:0;">Manually Upload or Add URL</label>
+          <select class="form-select" id="heroCarouselAddRole" style="width:auto;padding:6px 10px;font-size:0.78rem;">
+            <option value="auto">Auto-detect orientation</option>
+            <option value="landscape">Tag as Landscape (Desktop)</option>
+            <option value="portrait">Tag as Portrait (Mobile)</option>
+            <option value="both">Tag as Both</option>
+          </select>
+        </div>
+        <label class="upload-zone" for="heroCarouselFileInput" style="display:block;padding:1.1rem;">
+          <input type="file" id="heroCarouselFileInput" accept="image/*" multiple onchange="addHeroCarouselFiles(event)">
+          <p class="upload-zone-text"><strong>Click or drop image(s)</strong> to upload to the carousel</p>
+        </label>
         <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
           <input type="url" class="form-input" id="heroCarouselUrlInput" placeholder="Or paste image URL (https://...)">
           <button type="button" class="btn-primary btn-sm" style="padding:10px 18px;white-space:nowrap;" onclick="addHeroCarouselUrl()">Add URL</button>
         </div>
       </div>
 
-      <div class="form-group">
-        <label class="form-label">Active Carousel Images <span id="heroCarouselCount" style="color:var(--muted);font-weight:400;"></span></label>
-        <div class="edit-photos-grid" id="heroCarouselAdminGrid"></div>
-      </div>
-
-      <div class="form-group" id="heroCarouselExcludedWrap" style="display:none;margin-bottom:0;">
-        <label class="form-label">Removed Album Covers</label>
+      <div class="form-group" id="heroCarouselExcludedWrap" style="display:none;margin-bottom:0;margin-top:1rem;">
+        <label class="form-label">Excluded Album Covers</label>
         <div class="edit-photos-grid" id="heroCarouselExcludedGrid"></div>
       </div>
     </div>

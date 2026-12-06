@@ -338,21 +338,111 @@ function ensureCommentsTable(PDO $pdo): bool {
     }
 }
 
+const HERO_SYSTEM_TAG_NAMES = ['hero_carousel', 'hero_setting', 'hero_custom_landscape', 'hero_custom_portrait', 'hero_custom_both'];
+
+// Read natural pixel width, height, and orientation ('landscape' | 'portrait') for a local /uploads/ file
+function getLocalImageDimensions(string $url): array {
+    $empty = ['width' => null, 'height' => null, 'orientation' => null];
+    if (!str_starts_with($url, '/uploads/')) return $empty;
+    $local = safeFile(UPLOADS_DIR, substr($url, 9));
+    if (!$local) return $empty;
+    $info = @getimagesize($local);
+    if (!$info || empty($info[0]) || empty($info[1])) return $empty;
+    $w = (int) $info[0];
+    $h = (int) $info[1];
+    if (function_exists('exif_read_data')) {
+        $exif = @exif_read_data($local, 'IFD0');
+        $ort  = (int) ($exif['Orientation'] ?? 1);
+        if (in_array($ort, [5, 6, 7, 8], true)) [$w, $h] = [$h, $w];
+    }
+    if ($w <= 0 || $h <= 0) return $empty;
+    return ['width' => $w, 'height' => $h, 'orientation' => $w >= $h ? 'landscape' : 'portrait'];
+}
+
+// Assign or clear a 'hero_carousel' tag ('landscape' | 'portrait' | 'both' | 'excluded') on an ALBUM or IMAGE
+function setEntityHeroTag(PDO $pdo, string $entity, string $id, ?string $role): void {
+    $valid = ['landscape', 'portrait', 'both', 'excluded'];
+    $role  = ($role !== null && in_array(strtolower(trim($role)), $valid, true)) ? strtolower(trim($role)) : null;
+    if ($entity === 'image') {
+        $pdo->prepare("DELETE it FROM Image_Tag it JOIN TAG t ON it.tag_id = t.tag_id WHERE it.image_id = ? AND LOWER(t.tag_name) = 'hero_carousel'")
+            ->execute([$id]);
+        if ($role !== null) {
+            $tid = getOrCreateTag($pdo, 'hero_carousel', $role);
+            $pdo->prepare('INSERT IGNORE INTO Image_Tag (image_id, tag_id) VALUES (?, ?)')->execute([$id, $tid]);
+        }
+        return;
+    }
+    if ($entity === 'album') {
+        $pdo->prepare("DELETE atg FROM Album_Tag atg JOIN TAG t ON atg.tag_id = t.tag_id WHERE atg.album_id = ? AND LOWER(t.tag_name) = 'hero_carousel'")
+            ->execute([$id]);
+        if ($role !== null) {
+            $tid = getOrCreateTag($pdo, 'hero_carousel', $role);
+            $pdo->prepare('INSERT IGNORE INTO Album_Tag (album_id, tag_id) VALUES (?, ?)')->execute([$id, $tid]);
+        }
+    }
+}
+
+// Sync user-editable album tags (sport + label) while preserving internal hero_* tags
+function syncAlbumUserTags(PDO $pdo, string $albumId, ?string $sport, ?array $tags): void {
+    $pdo->prepare("DELETE atg FROM Album_Tag atg JOIN TAG t ON atg.tag_id = t.tag_id WHERE atg.album_id = ? AND LOWER(t.tag_name) NOT IN ('hero_carousel', 'hero_setting')")
+        ->execute([$albumId]);
+    $link = $pdo->prepare('INSERT IGNORE INTO Album_Tag (album_id, tag_id) VALUES (?, ?)');
+    $cleanSport = trim((string) ($sport ?? ''));
+    if ($cleanSport !== '') {
+        $link->execute([$albumId, getOrCreateTag($pdo, 'sport', $cleanSport)]);
+    }
+    if (is_array($tags)) {
+        foreach ($tags as $t) {
+            if (!is_string($t)) continue;
+            $t = trim($t);
+            if ($t === '') continue;
+            [$tn, $tv] = str_contains($t, ':') ? array_map('trim', explode(':', $t, 2)) : ['label', $t];
+            if ($tn === '' || $tv === '' || in_array(strtolower($tn), HERO_SYSTEM_TAG_NAMES, true)) continue;
+            if ($cleanSport !== '' && strcasecmp($tv, $cleanSport) === 0 && strtolower($tn) === 'label') continue;
+            $link->execute([$albumId, getOrCreateTag($pdo, $tn, $tv)]);
+        }
+    }
+}
+
 // Normalize hero_carousel config array
 function normalizeHeroCarouselCfg(array $raw): array {
     $cleanList = static fn(mixed $arr): array => is_array($arr)
         ? array_values(array_unique(array_filter(array_map(static fn($u) => is_string($u) ? trim($u) : '', $arr), static fn($u) => $u !== '')))
         : [];
+    $manualItems = [];
+    $seenManual  = [];
+    $rawManual   = is_array($raw['manual_items'] ?? null) ? $raw['manual_items'] : [];
+    foreach ($rawManual as $item) {
+        if (!is_array($item)) continue;
+        $u = trim((string) ($item['url'] ?? ''));
+        $r = strtolower(trim((string) ($item['role'] ?? 'landscape')));
+        if (!in_array($r, ['landscape', 'portrait', 'both'], true)) $r = 'landscape';
+        if ($u !== '' && !isset($seenManual[$u])) {
+            $seenManual[$u] = true;
+            $manualItems[]  = ['url' => $u, 'role' => $r];
+        }
+    }
+    // Migrate legacy manual_images strings cleanly
+    foreach ($cleanList($raw['manual_images'] ?? []) as $u) {
+        if (!isset($seenManual[$u])) {
+            $seenManual[$u] = true;
+            $manualItems[]  = ['url' => $u, 'role' => 'landscape'];
+        }
+    }
     return [
         'enabled'         => array_key_exists('enabled', $raw) ? (bool) $raw['enabled'] : true,
         'excluded_covers' => $cleanList($raw['excluded_covers'] ?? []),
-        'manual_images'   => $cleanList($raw['manual_images'] ?? []),
+        'manual_items'    => $manualItems,
+        'manual_images'   => array_map(static fn($m) => $m['url'], $manualItems),
     ];
 }
 
-// Ensure SITE_SETTING table exists and load hero_carousel setting (call outside transactions)
+// Load hero_carousel config from TAG (always works) + SITE_SETTING (best-effort)
 function loadHeroCarouselCfg(PDO $pdo): array {
-    $default = ['enabled' => true, 'excluded_covers' => [], 'manual_images' => []];
+    $cfg = ['enabled' => true, 'excluded_covers' => [], 'manual_items' => []];
+    $tagOverrides = [];
+
+    // 1. Optional SITE_SETTING JSON store
     try {
         $pdo->exec('CREATE TABLE IF NOT EXISTS SITE_SETTING (
             setting_key VARCHAR(64) PRIMARY KEY,
@@ -361,40 +451,288 @@ function loadHeroCarouselCfg(PDO $pdo): array {
         $st = $pdo->prepare('SELECT setting_value FROM SITE_SETTING WHERE setting_key = ?');
         $st->execute(['hero_carousel']);
         $json = $st->fetchColumn();
-        if (!is_string($json) || $json === '') return $default;
-        $decoded = json_decode($json, true);
-        return is_array($decoded) ? normalizeHeroCarouselCfg($decoded) : $default;
+        if (is_string($json) && $json !== '') {
+            $decoded = json_decode($json, true);
+            if (is_array($decoded)) $cfg = $decoded;
+        }
     } catch (Throwable $e) {
-        return $default;
+        // Fallback below uses core TAG table without needing CREATE TABLE privilege
     }
+
+    // 2. Merge authoritative TAG table entries (hero_setting + hero_custom_*)
+    try {
+        $st = $pdo->query("SELECT tag_name, tag_value FROM TAG WHERE tag_name IN ('hero_setting', 'hero_custom_landscape', 'hero_custom_portrait', 'hero_custom_both')");
+        foreach ($st->fetchAll() as $row) {
+            $tn = strtolower((string) $row['tag_name']);
+            $tv = trim((string) $row['tag_value']);
+            if ($tn === 'hero_setting') {
+                $tagOverrides['enabled'] = ($tv !== 'disabled' && $tv !== '0');
+            } elseif (str_starts_with($tn, 'hero_custom_') && $tv !== '') {
+                $role = substr($tn, strlen('hero_custom_'));
+                $tagOverrides['manual_map'][$tv] = $role;
+            }
+        }
+    } catch (Throwable $e) {}
+
+    $normalized = normalizeHeroCarouselCfg($cfg);
+    if (array_key_exists('enabled', $tagOverrides)) {
+        $normalized['enabled'] = $tagOverrides['enabled'];
+    }
+    if (!empty($tagOverrides['manual_map'])) {
+        $byUrl = [];
+        foreach ($normalized['manual_items'] as $m) $byUrl[$m['url']] = $m;
+        foreach ($tagOverrides['manual_map'] as $u => $r) $byUrl[$u] = ['url' => $u, 'role' => $r];
+        $normalized = normalizeHeroCarouselCfg([
+            'enabled'         => $normalized['enabled'],
+            'excluded_covers' => $normalized['excluded_covers'],
+            'manual_items'    => array_values($byUrl),
+        ]);
+    }
+    return $normalized;
 }
 
-// Persist hero_carousel setting to SITE_SETTING
+// Persist hero_carousel config cleanly into TAG (guaranteed) + SITE_SETTING (best-effort)
 function saveHeroCarouselCfg(PDO $pdo, array $cfg): array {
     $clean = normalizeHeroCarouselCfg($cfg);
-    loadHeroCarouselCfg($pdo); // ensures table exists
-    $json = json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    $pdo->prepare('INSERT INTO SITE_SETTING (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)')
-        ->execute(['hero_carousel', $json]);
+
+    // 1. Always persist toggle + short manual image URLs in core TAG table
+    try {
+        $pdo->prepare("DELETE FROM TAG WHERE tag_name IN ('hero_setting', 'hero_custom_landscape', 'hero_custom_portrait', 'hero_custom_both')")->execute();
+        $pdo->prepare('INSERT INTO TAG (tag_id, tag_name, tag_value) VALUES (?, ?, ?)')
+            ->execute([genId('tag'), 'hero_setting', $clean['enabled'] ? 'enabled' : 'disabled']);
+        foreach ($clean['manual_items'] as $m) {
+            if (strlen($m['url']) <= 95) {
+                $pdo->prepare('INSERT INTO TAG (tag_id, tag_name, tag_value) VALUES (?, ?, ?)')
+                    ->execute([genId('tag'), 'hero_custom_' . $m['role'], $m['url']]);
+            }
+        }
+    } catch (Throwable $e) {}
+
+    // 2. Also mirror full JSON (including long external URLs) into SITE_SETTING when available
+    try {
+        $pdo->exec('CREATE TABLE IF NOT EXISTS SITE_SETTING (
+            setting_key VARCHAR(64) PRIMARY KEY,
+            setting_value MEDIUMTEXT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        $json = json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $pdo->prepare('INSERT INTO SITE_SETTING (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)')
+            ->execute(['hero_carousel', $json]);
+    } catch (Throwable $e) {}
+
     return $clean;
 }
 
-// Build resolved hero_carousel payload (album covers minus excluded + manual additions)
-function buildHeroCarouselPayload(array $cfg, array $albums): array {
-    $albumCovers = [];
+// Load nested albums & flat images with dimensions, user tags, and hero_tag resolved from MariaDB
+function fetchPortfolioHierarchy(PDO $pdo): array {
+    ensureAlbumCoverColumn($pdo);
+    $hasIsoCol   = ensureMetadataIsoColumn($pdo);
+    $hasComments = ENABLE_COMMENTS ? ensureCommentsTable($pdo) : false;
+    $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
+    $isoSel      = $hasIsoCol ? ', m.iso' : '';
+    $imagesRaw   = attachImageTags($pdo, $pdo->query("SELECT i.*, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken$isoSel FROM IMAGE i LEFT JOIN METADATA m ON m.image_id = i.image_id ORDER BY i.upload_date ASC")->fetchAll());
+    $commentCounts = [];
+    if ($hasComments) {
+        foreach ($pdo->query('SELECT image_id, COUNT(*) AS cnt FROM IMAGE_COMMENT GROUP BY image_id')->fetchAll() as $cr) {
+            $commentCounts[$cr['image_id']] = (int) $cr['cnt'];
+        }
+    }
+    $photosByAlb = [];
+    $allPhotos   = [];
+    foreach ($imagesRaw as $img) {
+        $heroTag  = null;
+        $userTags = [];
+        foreach ($img['tags'] as $t) {
+            $tn = strtolower((string) $t['tag_name']);
+            if ($tn === 'hero_carousel') {
+                $heroTag = strtolower((string) $t['tag_value']);
+            } elseif (!in_array($tn, HERO_SYSTEM_TAG_NAMES, true)) {
+                $userTags[] = $t;
+            }
+        }
+        $dims = getLocalImageDimensions((string) $img['file_path']);
+        $photoObj = [
+            'id'            => $img['image_id'],
+            'image_id'      => $img['image_id'],
+            'album_id'      => $img['album_id'],
+            'url'           => $img['file_path'],
+            'file_name'     => $img['file_name'],
+            'file_path'     => $img['file_path'],
+            'file_type'     => $img['file_type'],
+            'file_size'     => (int) $img['file_size'],
+            'upload_date'   => (int) $img['upload_date'],
+            'like_count'    => (int) $img['like_count'],
+            'dl_count'      => (int) $img['dl_count'],
+            'comment_count' => $commentCounts[$img['image_id']] ?? 0,
+            'width'         => $dims['width'],
+            'height'        => $dims['height'],
+            'orientation'   => $dims['orientation'],
+            'hero_tag'      => $heroTag,
+            'tags'          => $userTags,
+            'metadata'      => [
+                'meta_id'       => $img['meta_id'],
+                'camera'        => $img['camera'],
+                'lens'          => $img['lens'],
+                'exposure'      => $img['exposure'],
+                'aperture'      => $img['aperture'],
+                'focal_length'  => $img['focal_length'] !== null ? (int) $img['focal_length'] : null,
+                'shutter_speed' => $img['shutter_speed'],
+                'date_taken'    => $img['date_taken'] !== null ? (int) $img['date_taken'] : null,
+                'iso'           => isset($img['iso']) && $img['iso'] !== null ? (int) $img['iso'] : null,
+            ],
+        ];
+        $photosByAlb[$img['album_id']][] = $photoObj;
+        $allPhotos[] = $photoObj;
+    }
+
+    $albums = [];
+    foreach ($albumsRaw as $alb) {
+        $aid = $alb['album_id'];
+        $ps  = $photosByAlb[$aid] ?? [];
+        $sport = null; $tagNames = []; $albHeroTag = null;
+        foreach ($alb['tags'] as $t) {
+            $tn = strtolower((string) $t['tag_name']);
+            if ($tn === 'hero_carousel') {
+                $albHeroTag = strtolower((string) $t['tag_value']);
+                continue;
+            }
+            if (in_array($tn, HERO_SYSTEM_TAG_NAMES, true)) continue;
+            $tagNames[] = $t['tag_value'];
+            if ($tn === 'sport') $sport = $t['tag_value'];
+        }
+        $cover     = !empty($alb['cover_url']) ? $alb['cover_url'] : ($ps[0]['url'] ?? null);
+        $coverDims = $cover ? getLocalImageDimensions((string) $cover) : ['width' => null, 'height' => null, 'orientation' => null];
+        $albums[] = [
+            'id'                => $aid,
+            'album_id'          => $aid,
+            'name'              => $alb['title'],
+            'title'             => $alb['title'],
+            'category'          => $alb['category_id'],
+            'category_id'       => $alb['category_id'],
+            'location'          => $alb['location'],
+            'sport'             => $sport,
+            'date'              => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null,
+            'event_date'        => $alb['event_date'] !== null ? (int) $alb['event_date'] : null,
+            'tags'              => $tagNames,
+            'hero_tag'          => $albHeroTag,
+            'cover'             => $cover,
+            'cover_width'       => $coverDims['width'],
+            'cover_height'      => $coverDims['height'],
+            'cover_orientation' => $coverDims['orientation'],
+            'photos'            => $ps,
+        ];
+    }
+    return ['albums' => $albums, 'photos' => $allPhotos];
+}
+
+// Build resolved hero_carousel payload with separate landscape (desktop) & portrait (mobile) lists
+function buildHeroCarouselPayload(array $cfg, array $albums, array $allPhotos = []): array {
+    $photoByUrl = [];
+    $albumNameById = [];
+    foreach ($albums as $alb) $albumNameById[$alb['album_id']] = $alb['name'];
+    foreach ($allPhotos as $p) {
+        if (!isset($photoByUrl[$p['url']])) $photoByUrl[$p['url']] = $p;
+    }
+
+    $landscapeItems = []; $landscapeSeen = [];
+    $portraitItems  = []; $portraitSeen  = [];
+    $excludedItems  = []; $excludedSeen  = [];
+    $allCovers      = []; $coverUrlSeen  = [];
+
+    $addLandscape = static function(array $item) use (&$landscapeItems, &$landscapeSeen): void {
+        if ($item['url'] !== '' && !isset($landscapeSeen[$item['url']])) {
+            $landscapeSeen[$item['url']] = true;
+            $landscapeItems[] = $item;
+        }
+    };
+    $addPortrait = static function(array $item) use (&$portraitItems, &$portraitSeen): void {
+        if ($item['url'] !== '' && !isset($portraitSeen[$item['url']])) {
+            $portraitSeen[$item['url']] = true;
+            $portraitItems[] = $item;
+        }
+    };
+
+    // 1. Custom manual entries (uploaded directly or pasted URL)
+    foreach ($cfg['manual_items'] as $m) {
+        $u    = $m['url'];
+        $role = $m['role'];
+        $dims = getLocalImageDimensions($u);
+        $item = [
+            'url'         => $u,
+            'source'      => 'manual',
+            'role'        => $role,
+            'orientation' => $dims['orientation'],
+        ];
+        if ($role === 'landscape' || $role === 'both') $addLandscape($item);
+        if ($role === 'portrait'  || $role === 'both') $addPortrait($item);
+    }
+
+    // 2. Photos inside albums explicitly tagged in DB Image_Tag ('hero_carousel': landscape | portrait | both)
+    foreach ($allPhotos as $p) {
+        $role = $p['hero_tag'] ?? null;
+        if (!$role || $role === 'excluded') continue;
+        $item = [
+            'url'         => $p['url'],
+            'source'      => 'photo',
+            'image_id'    => $p['image_id'],
+            'album_id'    => $p['album_id'],
+            'album_name'  => $albumNameById[$p['album_id']] ?? '',
+            'role'        => $role,
+            'orientation' => $p['orientation'],
+        ];
+        if ($role === 'landscape' || $role === 'both') $addLandscape($item);
+        if ($role === 'portrait'  || $role === 'both') $addPortrait($item);
+    }
+
+    // 3. Album covers (automatically included on desktop/landscape if horizontal & not excluded/portrait-only)
+    $excludedSet = array_flip($cfg['excluded_covers']);
     foreach ($albums as $alb) {
         $cov = trim((string) ($alb['cover'] ?? ''));
-        if ($cov !== '' && !in_array($cov, $albumCovers, true)) $albumCovers[] = $cov;
+        if ($cov === '' || isset($coverUrlSeen[$cov])) continue;
+        $coverUrlSeen[$cov] = true;
+        $linkedImg   = $photoByUrl[$cov] ?? null;
+        $effRole     = $alb['hero_tag'] ?: ($linkedImg['hero_tag'] ?? null);
+        $orientation = $alb['cover_orientation'] ?? ($linkedImg['orientation'] ?? null);
+        $isExcluded  = ($effRole === 'excluded') || isset($excludedSet[$cov]);
+
+        $coverItem = [
+            'url'         => $cov,
+            'source'      => 'cover',
+            'album_id'    => $alb['album_id'],
+            'album_name'  => $alb['name'],
+            'image_id'    => $linkedImg['image_id'] ?? null,
+            'role'        => $isExcluded ? 'excluded' : ($effRole ?: ($orientation === 'portrait' ? 'portrait-auto-skip' : 'cover-auto')),
+            'hero_tag'    => $effRole,
+            'orientation' => $orientation,
+        ];
+        $allCovers[] = $coverItem;
+
+        if ($isExcluded) {
+            if (!isset($excludedSeen[$cov])) {
+                $excludedSeen[$cov] = true;
+                $excludedItems[]    = $coverItem;
+            }
+            continue;
+        }
+        if ($effRole === 'portrait' || $effRole === 'both') {
+            $addPortrait($coverItem + ['role' => $effRole]);
+        }
+        if ($effRole === 'landscape' || $effRole === 'both' || ($effRole === null && $orientation !== 'portrait')) {
+            $addLandscape($coverItem + ['role' => $effRole ?: 'landscape']);
+        }
     }
-    $excludedSet = array_flip($cfg['excluded_covers']);
-    $images = [];
-    foreach ($albumCovers as $cov) {
-        if (!isset($excludedSet[$cov])) $images[] = $cov;
-    }
-    foreach ($cfg['manual_images'] as $m) {
-        if (!in_array($m, $images, true)) $images[] = $m;
-    }
-    return $cfg + ['album_covers' => $albumCovers, 'images' => $images];
+
+    $landscapeUrls = array_map(static fn($i) => $i['url'], $landscapeItems);
+    $portraitUrls  = array_map(static fn($i) => $i['url'], $portraitItems);
+    return $cfg + [
+        'album_covers'     => array_map(static fn($c) => $c['url'], $allCovers),
+        'all_covers'       => $allCovers,
+        'landscape_items'  => $landscapeItems,
+        'portrait_items'   => $portraitItems,
+        'excluded_items'   => $excludedItems,
+        'landscape_images' => $landscapeUrls,
+        'portrait_images'  => $portraitUrls,
+        'images'           => $landscapeUrls,
+    ];
 }
 
 // ---------------------------------------------------------------------------
@@ -596,69 +934,100 @@ try {
 
     // GET /api/db — full nested dump for the GUI (albums > photos > metadata/tags) 
     if ($uri === '/api/db' && $method === 'GET') {
-        ensureAlbumCoverColumn($pdo);
-        $hasIsoCol   = ensureMetadataIsoColumn($pdo);
-        $hasComments = ENABLE_COMMENTS ? ensureCommentsTable($pdo) : false;
         $heroCfg     = loadHeroCarouselCfg($pdo);
         $collections = $pdo->query('SELECT * FROM COLLECTION')->fetchAll();
         $categories  = $pdo->query('SELECT * FROM CATEGORY')->fetchAll();
-        $albumsRaw   = attachAlbumTags($pdo, $pdo->query('SELECT * FROM ALBUM ORDER BY event_date DESC')->fetchAll());
-        $isoSel      = $hasIsoCol ? ', m.iso' : '';
-        $imagesRaw   = attachImageTags($pdo, $pdo->query("SELECT i.*, m.meta_id, m.camera, m.lens, m.exposure, m.aperture, m.focal_length, m.shutter_speed, m.date_taken$isoSel FROM IMAGE i LEFT JOIN METADATA m ON m.image_id = i.image_id ORDER BY i.upload_date ASC")->fetchAll());
-        $commentCounts = [];
-        if ($hasComments) {
-            foreach ($pdo->query('SELECT image_id, COUNT(*) AS cnt FROM IMAGE_COMMENT GROUP BY image_id')->fetchAll() as $cr) {
-                $commentCounts[$cr['image_id']] = (int) $cr['cnt'];
-            }
-        }
-        // Group images by album for the front end
-        $photosByAlb = [];
-        foreach ($imagesRaw as $img) {
-            $photosByAlb[$img['album_id']][] = [
-                'id' => $img['image_id'], 'image_id' => $img['image_id'], 'url' => $img['file_path'],
-                'file_name' => $img['file_name'], 'file_path' => $img['file_path'], 'file_type' => $img['file_type'],
-                'file_size' => (int) $img['file_size'], 'upload_date' => (int) $img['upload_date'],
-                'like_count' => (int) $img['like_count'], 'dl_count' => (int) $img['dl_count'],
-                'comment_count' => $commentCounts[$img['image_id']] ?? 0,
-                'tags' => $img['tags'],
-                'metadata' => ['meta_id' => $img['meta_id'], 'camera' => $img['camera'], 'lens' => $img['lens'], 'exposure' => $img['exposure'], 'aperture' => $img['aperture'], 'focal_length' => $img['focal_length'] !== null ? (int) $img['focal_length'] : null, 'shutter_speed' => $img['shutter_speed'], 'date_taken' => $img['date_taken'] !== null ? (int) $img['date_taken'] : null, 'iso' => isset($img['iso']) && $img['iso'] !== null ? (int) $img['iso'] : null],
-            ];
-        }
-        // Build album objects with sport, date, cover, and photos
-        $albums = [];
-        foreach ($albumsRaw as $alb) {
-            $aid = $alb['album_id'];
-            $ps  = $photosByAlb[$aid] ?? [];
-            $sport = null; $tagNames = [];
-            foreach ($alb['tags'] as $t) { $tagNames[] = $t['tag_value']; if (strtolower($t['tag_name']) === 'sport') $sport = $t['tag_value']; }
-            // Prefer stored cover_url, falling back to the first photo in the album
-            $cover = !empty($alb['cover_url']) ? $alb['cover_url'] : ($ps[0]['url'] ?? null);
-            $albums[] = ['id' => $aid, 'album_id' => $aid, 'name' => $alb['title'], 'title' => $alb['title'], 'category' => $alb['category_id'], 'category_id' => $alb['category_id'], 'location' => $alb['location'], 'sport' => $sport, 'date' => $alb['event_date'] ? gmdate('Y-m-d', (int) $alb['event_date']) : null, 'event_date' => $alb['event_date'] !== null ? (int) $alb['event_date'] : null, 'tags' => $tagNames, 'cover' => $cover, 'photos' => $ps];
-        }
+        $hier        = fetchPortfolioHierarchy($pdo);
         jsonResponse([
             'collections'      => $collections,
             'categories'       => $categories,
-            'albums'           => $albums,
+            'albums'           => $hier['albums'],
             'comments_enabled' => ENABLE_COMMENTS,
-            'hero_carousel'    => buildHeroCarouselPayload($heroCfg, $albums),
+            'hero_carousel'    => buildHeroCarouselPayload($heroCfg, $hier['albums'], $hier['photos']),
         ]);
     }
 
-    // GET/POST/PUT /api/hero-carousel — read or update home page background carousel config
+    // GET/POST/PUT /api/hero-carousel — read or update home page background carousel config & DB tags
     if ($uri === '/api/hero-carousel' && in_array($method, ['GET', 'POST', 'PUT'], true)) {
         if ($method !== 'GET') {
             requireAdmin();
             $cur = loadHeroCarouselCfg($pdo);
             $b   = getJsonBody();
-            $next = [
-                'enabled'         => array_key_exists('enabled', $b) ? (bool) $b['enabled'] : $cur['enabled'],
-                'excluded_covers' => array_key_exists('excluded_covers', $b) ? $b['excluded_covers'] : $cur['excluded_covers'],
-                'manual_images'   => array_key_exists('manual_images', $b) ? $b['manual_images'] : $cur['manual_images'],
-            ];
-            $cfg = saveHeroCarouselCfg($pdo, $next);
-            jsonResponse(['ok' => true, 'hero_carousel' => $cfg]);
+            $act = strtolower(trim((string) ($b['action'] ?? '')));
+
+            if ($act === 'toggle') {
+                $cur['enabled'] = !empty($b['enabled']);
+                $cur = saveHeroCarouselCfg($pdo, $cur);
+            } elseif ($act === 'set_image_role') {
+                $imgId = trim((string) ($b['image_id'] ?? ''));
+                $role  = isset($b['role']) ? trim((string) $b['role']) : null;
+                if ($imgId === '') jsonResponse(['error' => 'image_id required'], 400);
+                $normRole = ($role === '' || $role === 'none' || $role === 'default') ? null : strtolower($role);
+                setEntityHeroTag($pdo, 'image', $imgId, $normRole);
+                $hasCov = ensureAlbumCoverColumn($pdo);
+                $stCov  = $pdo->prepare('SELECT i.file_path, a.album_id' . ($hasCov ? ', a.cover_url' : '') . ' FROM IMAGE i JOIN ALBUM a ON a.album_id = i.album_id WHERE i.image_id = ?');
+                $stCov->execute([$imgId]);
+                if ($covRow = $stCov->fetch()) {
+                    $fp = (string) ($covRow['file_path'] ?? '');
+                    if ($hasCov && (string) ($covRow['cover_url'] ?? '') === $fp) {
+                        setEntityHeroTag($pdo, 'album', (string) $covRow['album_id'], $normRole);
+                    }
+                    if ($fp !== '' && $normRole !== 'excluded' && in_array($fp, $cur['excluded_covers'], true)) {
+                        $cur['excluded_covers'] = array_values(array_filter($cur['excluded_covers'], static fn($u) => $u !== $fp));
+                        $cur = saveHeroCarouselCfg($pdo, $cur);
+                    }
+                }
+            } elseif ($act === 'set_album_role') {
+                $albId = trim((string) ($b['album_id'] ?? ''));
+                $role  = isset($b['role']) ? trim((string) $b['role']) : null;
+                $url   = trim((string) ($b['url'] ?? ''));
+                if ($albId === '') jsonResponse(['error' => 'album_id required'], 400);
+                $normRole = ($role === '' || $role === 'none' || $role === 'default') ? null : strtolower($role);
+                setEntityHeroTag($pdo, 'album', $albId, $normRole);
+                // Keep matching cover IMAGE hero_tag & legacy excluded_covers list aligned
+                if ($url !== '') {
+                    $stImg = $pdo->prepare('SELECT image_id FROM IMAGE WHERE album_id = ? AND file_path = ? LIMIT 1');
+                    $stImg->execute([$albId, $url]);
+                    $coverImgId = $stImg->fetchColumn();
+                    if ($coverImgId !== false) setEntityHeroTag($pdo, 'image', (string) $coverImgId, $normRole);
+                    $cur['excluded_covers'] = ($normRole === 'excluded')
+                        ? array_values(array_unique(array_merge($cur['excluded_covers'], [$url])))
+                        : array_values(array_filter($cur['excluded_covers'], static fn($u) => $u !== $url));
+                    $cur = saveHeroCarouselCfg($pdo, $cur);
+                }
+            } elseif ($act === 'add_manual' || $act === 'set_manual_role') {
+                $url  = trim((string) ($b['url'] ?? ''));
+                $role = strtolower(trim((string) ($b['role'] ?? 'auto')));
+                if ($url === '') jsonResponse(['error' => 'url required'], 400);
+                if (!in_array($role, ['landscape', 'portrait', 'both'], true)) {
+                    $dims = getLocalImageDimensions($url);
+                    $role = ($dims['orientation'] === 'portrait') ? 'portrait' : 'landscape';
+                }
+                $byUrl = [];
+                foreach ($cur['manual_items'] as $m) $byUrl[$m['url']] = $m;
+                $byUrl[$url] = ['url' => $url, 'role' => $role];
+                $cur['manual_items']    = array_values($byUrl);
+                $cur['excluded_covers'] = array_values(array_filter($cur['excluded_covers'], static fn($u) => $u !== $url));
+                $cur = saveHeroCarouselCfg($pdo, $cur);
+            } elseif ($act === 'remove_manual') {
+                $url = trim((string) ($b['url'] ?? ''));
+                $cur['manual_items'] = array_values(array_filter($cur['manual_items'], static fn($m) => $m['url'] !== $url));
+                $cur = saveHeroCarouselCfg($pdo, $cur);
+            } else {
+                $next = [
+                    'enabled'         => array_key_exists('enabled', $b) ? (bool) $b['enabled'] : $cur['enabled'],
+                    'excluded_covers' => array_key_exists('excluded_covers', $b) ? $b['excluded_covers'] : $cur['excluded_covers'],
+                    'manual_items'    => array_key_exists('manual_items', $b) ? $b['manual_items'] : $cur['manual_items'],
+                    'manual_images'   => array_key_exists('manual_images', $b) ? $b['manual_images'] : [],
+                ];
+                $cur = saveHeroCarouselCfg($pdo, $next);
+            }
+            $hier = fetchPortfolioHierarchy($pdo);
+            jsonResponse(['ok' => true, 'hero_carousel' => buildHeroCarouselPayload($cur, $hier['albums'], $hier['photos'])]);
         }
-        jsonResponse(['hero_carousel' => loadHeroCarouselCfg($pdo)]);
+        $cur  = loadHeroCarouselCfg($pdo);
+        $hier = fetchPortfolioHierarchy($pdo);
+        jsonResponse(['hero_carousel' => buildHeroCarouselPayload($cur, $hier['albums'], $hier['photos'])]);
     }
 
     // GET /api/search — multi-table image search with filters and sorting
@@ -744,7 +1113,8 @@ try {
                 $sz = max(1, (int) filesize($dest));
                 $mime = mime_content_type($dest) ?: 'image/jpeg';
                 $meta = extractExif($dest, $_POST);
-                $uploaded[] = ['file_name' => $safe, 'file_path' => $url, 'file_type' => $mime, 'file_size' => $sz, 'metadata' => $meta];
+                $dims = getLocalImageDimensions($url);
+                $uploaded[] = ['file_name' => $safe, 'file_path' => $url, 'file_type' => $mime, 'file_size' => $sz, 'width' => $dims['width'], 'height' => $dims['height'], 'orientation' => $dims['orientation'], 'metadata' => $meta];
                 // Only create DB rows if an album was given
                 if ($albumId !== '') {
                     $imgId = genId('img'); $now = time();
@@ -842,11 +1212,23 @@ try {
             }
             $sets[] = "$k = ?"; $params[] = $v;
         }
-        if (!$sets) jsonResponse(['error' => 'No editable fields'], 400);
-        $params[] = $id;
-        $st = $pdo->prepare("UPDATE $tbl SET " . implode(', ', $sets) . " WHERE $pk = ?");
-        $st->execute($params);
-        jsonResponse(['ok' => true, 'rows_affected' => $st->rowCount()]);
+        if (!$sets && !($ent === 'album' && (array_key_exists('sport', $flds) || array_key_exists('tags', $flds)))) {
+            jsonResponse(['error' => 'No editable fields'], 400);
+        }
+        $rowsAffected = 0;
+        if ($sets) {
+            $params[] = $id;
+            $st = $pdo->prepare("UPDATE $tbl SET " . implode(', ', $sets) . " WHERE $pk = ?");
+            $st->execute($params);
+            $rowsAffected = $st->rowCount();
+        }
+        if ($ent === 'album' && (array_key_exists('sport', $flds) || array_key_exists('tags', $flds))) {
+            $catVal = $flds['category_id'] ?? null;
+            $sportVal = ($catVal !== null && $catVal !== 'sports') ? null : ($flds['sport'] ?? null);
+            $tagsArr  = is_array($flds['tags'] ?? null) ? $flds['tags'] : null;
+            syncAlbumUserTags($pdo, $id, $sportVal !== null ? (string) $sportVal : null, $tagsArr);
+        }
+        jsonResponse(['ok' => true, 'rows_affected' => $rowsAffected]);
     }
 
     // DELETE/POST /api/delete — admin deletes image/album/tag (DB cascades + file cleanup)
@@ -902,9 +1284,9 @@ try {
             $heroCfg = loadHeroCarouselCfg($pdo);
             $removedSet = array_flip($files);
             $newExcluded = array_values(array_filter($heroCfg['excluded_covers'], static fn($u) => !isset($removedSet[$u])));
-            $newManual   = array_values(array_filter($heroCfg['manual_images'],   static fn($u) => !isset($removedSet[$u])));
-            if ($newExcluded !== $heroCfg['excluded_covers'] || $newManual !== $heroCfg['manual_images']) {
-                saveHeroCarouselCfg($pdo, ['enabled' => $heroCfg['enabled'], 'excluded_covers' => $newExcluded, 'manual_images' => $newManual]);
+            $newManual   = array_values(array_filter($heroCfg['manual_items'],    static fn($m) => !isset($removedSet[$m['url']])));
+            if ($newExcluded !== $heroCfg['excluded_covers'] || $newManual !== $heroCfg['manual_items']) {
+                saveHeroCarouselCfg($pdo, ['enabled' => $heroCfg['enabled'], 'excluded_covers' => $newExcluded, 'manual_items' => $newManual]);
             }
         }
         jsonResponse(['ok' => true, 'rows_deleted' => $cnt]);
