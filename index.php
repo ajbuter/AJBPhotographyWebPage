@@ -836,7 +836,7 @@
         </div><!-- end #editAlbumFields -->
       </div><!-- end #tabEdit -->
 
-
+    </div><!-- end .admin-body -->
   </div><!-- end .admin-modal -->
 </div><!-- end #adminPanel -->
 
