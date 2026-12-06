@@ -1913,11 +1913,12 @@ async function removePhotoFromAlbum(albumId, photoId) {
   const removedPhoto = prevAlbum?.photos?.find(p => p.id === photoId);
 
   const res = await fetch('/api/delete', {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify({ entity: 'image', id: photoId })
   });
-  if (!res.ok) { showToast('Failed to delete photo.'); return; }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || data.details || 'Failed to delete photo.'); return; }
 
   await loadDb();
   const album = db.albums.find(a => a.id === albumId);
@@ -2030,15 +2031,16 @@ async function saveAlbumEdits() {
 async function deleteAlbum() {
   const sel   = document.getElementById('editAlbumSelect');
   const album = db.albums.find(a => a.id === sel?.value);
-  if (!album) return;
+  if (!album) { showToast('No album selected.'); return; }
   if (!confirm(`Delete album "${album.name}"? This cannot be undone.`)) return;
 
   const res = await fetch('/api/delete', {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify({ entity: 'album', id: album.id })
   });
-  if (!res.ok) { showToast('Failed to delete album.'); return; }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showToast(data.error || data.details || 'Failed to delete album.'); return; }
 
   await loadDb();
   closeAdmin();

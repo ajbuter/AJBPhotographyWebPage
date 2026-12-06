@@ -829,8 +829,8 @@
 
           <!-- Save / Delete row -->
           <div style="display:flex;gap:0.75rem;margin-top:0.5rem;">
-            <button class="btn-primary" style="flex:1;padding:14px;" onclick="saveAlbumEdits()">Save Changes</button>
-            <button class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">Delete</button>
+            <button type="button" class="btn-primary" style="flex:1;padding:14px;" onclick="saveAlbumEdits()">Save Changes</button>
+            <button type="button" class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">Delete</button>
           </div>
 
         </div><!-- end #editAlbumFields -->
