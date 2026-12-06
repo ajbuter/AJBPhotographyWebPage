@@ -15,10 +15,13 @@ let heroCarouselOrientMode = null;
 let lightboxImages         = [];
 let lightboxPhotos         = [];
 let lightboxIndex          = 0;
-let pendingCoverUrl        = null;
-let pendingEditCoverUrl    = null;
-let pendingEditCoverDirty  = false;
-let pendingPhotoUrls       = [];
+let pendingCoverFile           = null;
+let pendingCoverPreviewUrl     = null;
+let pendingEditCoverUrl        = null;
+let pendingEditCoverFile       = null;
+let pendingEditCoverPreviewUrl = null;
+let pendingEditCoverDirty      = false;
+let pendingPhotoFiles          = [];
 let pendingImportFiles     = { json: null, csv: null };
 let commentsEnabled        = true;
 let isAdmin                = false;
@@ -56,6 +59,10 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function revokeObjectUrlSafe(url) {
+  if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
 }
 
 function getThumbUrl(url) {
@@ -99,10 +106,30 @@ async function uploadFile(file, albumId = '') {
 }
 
 async function loadDb() {
-  const { data } = await apiJson('/api/db');
+  const { ok, data } = await apiJson('/api/db');
+  if (!ok) { showToast(data.error || 'Could not load portfolio data.'); return false; }
   db = data && Array.isArray(data.albums) ? data : { albums: [] };
   if (typeof db.comments_enabled === 'boolean') commentsEnabled = db.comments_enabled;
   renderHeroCarousel();
+  return true;
+}
+
+async function withBusyButton(btnId, busyText, fn) {
+  const btn = $(btnId);
+  if (btn?.disabled) return;
+  const prevText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    if (busyText) btn.textContent = busyText;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      if (busyText) btn.textContent = prevText;
+    }
+  }
 }
 
 function refreshActiveViews() {
@@ -151,6 +178,7 @@ function scrollPageToTop() {
 }
 
 function setActivePage(activeId) {
+  if ($('lightbox')?.classList.contains('open')) closeLightbox();
   document.querySelectorAll('.page').forEach(p => {
     const isActive = p.id === activeId;
     p.classList.toggle('active', isActive);
@@ -177,6 +205,7 @@ function navigateToSection(sectionId) {
 }
 
 function showCategory(cat, sportFilter = 'All', pushHistory = true, tagFilter = 'All') {
+  if (!CAT_META[cat]) { showHome(pushHistory); return; }
   currentAlbumId     = null;
   currentCategory    = cat;
   currentSportFilter = sportFilter;
@@ -209,11 +238,15 @@ function handleHash(pushHistory = false) {
     requestAnimationFrame(() => $(hash.slice(1))?.scrollIntoView({ behavior: 'smooth' }));
     return;
   } else if (hash.startsWith('#') && hash.length > 1) {
-    const clean    = hash.slice(1);
+    const clean = hash.slice(1);
     const [cat, rawSub] = clean.split('/', 2);
-    const sub      = rawSub ? decodeURIComponent(rawSub) : 'All';
+    let sub = 'All';
+    if (rawSub) {
+      try { sub = decodeURIComponent(rawSub); } catch { sub = rawSub; }
+    }
     if (CAT_META[cat]) {
-      showCategory(cat, SPORTS_LIST.includes(sub) ? sub : 'All', pushHistory);
+      const validSports = getSportOptions();
+      showCategory(cat, validSports.includes(sub) ? sub : 'All', pushHistory);
       return;
     }
   }
@@ -232,6 +265,19 @@ function handleContactSubmit(e) {
 // -----------------------------------------------------------------------------
 // CATEGORY PAGE & ALBUMS GRID
 // -----------------------------------------------------------------------------
+
+function getSportOptions() {
+  const seen = new Set(SPORTS_LIST);
+  const extra = [];
+  for (const alb of db.albums || []) {
+    const sp = String(alb.sport || '').trim();
+    if (sp && !seen.has(sp)) {
+      seen.add(sp);
+      extra.push(sp);
+    }
+  }
+  return extra.length ? [...SPORTS_LIST, ...extra] : SPORTS_LIST;
+}
 
 function getCategoryTagOptions(cat) {
   const tagsByLower = new Map();
@@ -264,11 +310,12 @@ function renderCategoryPage(pushHistory = true) {
   const sportSel = $('albumSportFilter');
   if (sportSel) {
     if (currentCategory === 'sports') {
+      const sportOpts = getSportOptions();
       sportSel.style.display = '';
-      sportSel.innerHTML = SPORTS_LIST.map(s =>
+      sportSel.innerHTML = sportOpts.map(s =>
         `<option value="${escapeHtml(s)}">${s === 'All' ? 'All Sports' : escapeHtml(s)}</option>`
       ).join('');
-      sportSel.value     = SPORTS_LIST.includes(currentSportFilter) ? currentSportFilter : 'All';
+      sportSel.value     = sportOpts.includes(currentSportFilter) ? currentSportFilter : 'All';
       currentSportFilter = sportSel.value;
     } else {
       sportSel.style.display = 'none';
@@ -358,7 +405,7 @@ function renderAlbumsGrid(pushHistory = true) {
             ${a.sport ? `<span>${escapeHtml(a.sport)}</span>` : ''}
             ${dateStr ? `<span>${escapeHtml(dateStr)}</span>` : ''}
           </div>
-          <div class="album-tags-row">${tags}</div>
+          ${tags ? `<div class="album-tags-row">${tags}</div>` : ''}
           <div class="album-actions">
             <button type="button" class="btn-sm btn-share" onclick="event.stopPropagation();shareAlbumById('${safeId}')">Share</button>
             <button type="button" class="btn-sm btn-edit-album" data-admin-only="true" onclick="event.stopPropagation();openAdminEditAlbum('${safeId}')">Edit</button>
@@ -603,7 +650,22 @@ function syncPhotoStatBadges(photo) {
 function updateLightbox() {
   const photo = lightboxPhotos[lightboxIndex];
   const url   = photo ? photo.url : lightboxImages[lightboxIndex];
-  $('lightboxImg').src             = url || '';
+  const img   = $('lightboxImg');
+  const wrap  = $('lightboxImgWrap');
+  if (img) {
+    img.onload = () => wrap?.classList.remove('is-loading');
+    img.onerror = () => wrap?.classList.remove('is-loading');
+    if (url) {
+      if (img.getAttribute('src') !== url) {
+        wrap?.classList.add('is-loading');
+        img.src = url;
+      }
+      if (img.complete && img.naturalWidth > 0) wrap?.classList.remove('is-loading');
+    } else {
+      wrap?.classList.remove('is-loading');
+      img.removeAttribute('src');
+    }
+  }
   $('lightboxCaption').textContent = `${lightboxIndex + 1} / ${lightboxImages.length}`;
 
   const dl    = $('lightboxDownload');
@@ -622,6 +684,8 @@ function closeLightbox() {
   const lb = $('lightbox');
   lb.classList.remove('open');
   lb.setAttribute('aria-hidden', 'true');
+  $('lightboxImgWrap')?.classList.remove('is-loading');
+  $('lightboxImg')?.removeAttribute('src');
   toggleLightboxComments(false);
   document.body.style.overflow = '';
 }
@@ -736,17 +800,19 @@ async function submitLightboxComment(e) {
   const body     = bodyEl.value.trim();
   if (!body) return;
 
-  const { ok, data } = await apiJson('/api/comments', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ image_id: photo.id, author_name: authorEl.value.trim(), body }),
-  });
-  if (!ok) { showToast(data.error || 'Failed to post comment.'); return; }
+  await withBusyButton('lightboxCommentSubmitBtn', '…', async () => {
+    const { ok, data } = await apiJson('/api/comments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_id: photo.id, author_name: authorEl.value.trim(), body }),
+    });
+    if (!ok) { showToast(data.error || 'Failed to post comment.'); return; }
 
-  bodyEl.value = '';
-  photo.comment_count = data.comment_count ?? ((photo.comment_count || 0) + 1);
-  syncPhotoStatBadges(photo);
-  await loadPhotoComments(photo.id);
+    bodyEl.value = '';
+    photo.comment_count = data.comment_count ?? ((photo.comment_count || 0) + 1);
+    syncPhotoStatBadges(photo);
+    await loadPhotoComments(photo.id);
+  });
 }
 
 async function deleteLightboxComment(commentId, photoId) {
@@ -856,8 +922,6 @@ async function sendHeroCarouselAction(payload) {
     body: JSON.stringify(payload),
   });
   if (!ok) { showToast(data.error || `Carousel update failed (${status}).`); return false; }
-  if (data.hero_carousel) db.hero_carousel = data.hero_carousel;
-  renderHeroCarousel();
   await loadDb();
   renderHeroCarouselAdminModal();
   return true;
@@ -994,8 +1058,9 @@ function renderHeroCarouselPicker() {
     grid.innerHTML = covers.map(c => {
       const orient = c.orientation === 'portrait' ? 'Portrait' : (c.orientation === 'landscape' ? 'Landscape' : 'Cover');
       const role   = c.hero_tag || (c.orientation === 'portrait' ? 'none' : 'landscape');
+      const isOff  = role === 'none' || role === 'excluded';
       return `
-        <div class="hero-card" title="${escapeHtml(c.album_name || '')}">
+        <div class="hero-card ${isOff ? 'hero-card--off' : ''}" title="${escapeHtml(c.album_name || '')}">
           <img src="${escapeHtml(getThumbUrl(c.url))}" alt="">
           <span class="hero-orient-badge">${orient}</span>
           <div class="hero-card-meta">${buildHeroCardRoleButtons({ source: 'cover', id: c.album_id, url: c.url, currentRole: role, isCover: true, viewMode: 'picker' })}</div>
@@ -1011,11 +1076,13 @@ function renderHeroCarouselPicker() {
   }
   grid.innerHTML = photos.map(p => {
     const orient = p.orientation === 'portrait' ? 'Portrait' : (p.orientation === 'landscape' ? 'Landscape' : 'Photo');
+    const role   = p.hero_tag || 'none';
+    const badge  = role === 'none' && (orient === 'Landscape' || orient === 'Portrait') ? `File: ${orient}` : orient;
     return `
-      <div class="hero-card" title="${escapeHtml(p.file_name || '')}">
+      <div class="hero-card ${role === 'none' ? 'hero-card--off' : ''}" title="${escapeHtml(p.file_name || '')}">
         <img src="${escapeHtml(getThumbUrl(p.url))}" alt="">
-        <span class="hero-orient-badge">${orient}</span>
-        <div class="hero-card-meta">${buildHeroCardRoleButtons({ source: 'photo', id: p.id, url: p.url, currentRole: p.hero_tag || 'none', isCover: false, viewMode: 'picker' })}</div>
+        <span class="hero-orient-badge">${badge}</span>
+        <div class="hero-card-meta">${buildHeroCardRoleButtons({ source: 'photo', id: p.id, url: p.url, currentRole: role, isCover: false, viewMode: 'picker' })}</div>
       </div>`;
   }).join('');
 }
@@ -1109,13 +1176,13 @@ $('heroCarouselModal')?.addEventListener('click', e => {
 // ADMIN PANEL (CREATE ALBUM, ADD PHOTOS / IMPORT, EDIT ALBUM)
 // -----------------------------------------------------------------------------
 
-function openAdmin(tab) {
+function openAdmin(tab, editAlbumId = null) {
   const panel = $('adminPanel');
   panel.classList.add('open');
   panel.setAttribute('aria-hidden', 'false');
   document.body.style.overflow = 'hidden';
   populateAlbumSelect();
-  switchAdminTab(tab);
+  switchAdminTab(tab, editAlbumId);
 
   if (currentCategory && $('albumCategory')) {
     $('albumCategory').value = currentCategory;
@@ -1131,27 +1198,35 @@ function closeAdmin() {
   panel.classList.remove('open');
   panel.setAttribute('aria-hidden', 'true');
   document.body.style.overflow = '';
-  pendingCoverUrl       = null;
-  pendingEditCoverUrl   = null;
-  pendingEditCoverDirty = false;
-  pendingPhotoUrls      = [];
-  pendingImportFiles    = { json: null, csv: null };
+  revokeObjectUrlSafe(pendingCoverPreviewUrl);
+  revokeObjectUrlSafe(pendingEditCoverPreviewUrl);
+  pendingPhotoFiles.forEach(entry => revokeObjectUrlSafe(entry?.previewUrl));
+  pendingCoverFile           = null;
+  pendingCoverPreviewUrl     = null;
+  pendingEditCoverUrl        = null;
+  pendingEditCoverFile       = null;
+  pendingEditCoverPreviewUrl = null;
+  pendingEditCoverDirty      = false;
+  pendingPhotoFiles          = [];
+  pendingImportFiles         = { json: null, csv: null };
   $('uploadPreview').innerHTML        = '';
   $('editUploadPreview').innerHTML    = '';
   $('coverPreviewWrap').style.display = 'none';
+  $('coverPreviewImg')?.removeAttribute('src');
+  $('editCoverCurrentImg')?.removeAttribute('src');
   if ($('jsonImportFileName')) $('jsonImportFileName').textContent = 'No file selected';
   if ($('csvImportFileName'))  $('csvImportFileName').textContent  = 'No file selected';
-  if ($('jsonImportInput'))    $('jsonImportInput').value = '';
-  if ($('csvImportInput'))     $('csvImportInput').value  = '';
+  ['coverInput', 'photosInput', 'editCoverInput', 'editMorePhotosInput', 'jsonImportInput', 'csvImportInput']
+    .forEach(id => { if ($(id)) $(id).value = ''; });
 }
 
-function switchAdminTab(tab) {
+function switchAdminTab(tab, editAlbumId = null) {
   const tabs = ['album', 'photos', 'edit'];
   document.querySelectorAll('#adminTabs .admin-tab').forEach((t, i) => t.classList.toggle('active', tabs[i] === tab));
   $('tabAlbum').classList.toggle('active',  tab === 'album');
   $('tabPhotos').classList.toggle('active', tab === 'photos');
   $('tabEdit').classList.toggle('active',   tab === 'edit');
-  if (tab === 'edit') populateEditAlbumSelect();
+  if (tab === 'edit') populateEditAlbumSelect(editAlbumId);
 }
 
 function switchPhotoTab(tab) {
@@ -1207,35 +1282,35 @@ async function backfillExistingExif(force = false) {
   }
 }
 
-async function handleCoverUpload(e) {
+function handleCoverUpload(e) {
   const file = e.target.files?.[0];
+  e.target.value = '';
   if (!file) return;
-  const { ok, data } = await uploadFile(file);
-  if (!ok || !data.urls?.length) { showToast(data.error || 'Failed to upload cover.'); return; }
-  pendingCoverUrl = data.urls[0];
-  $('coverPreviewImg').src            = pendingCoverUrl;
+  revokeObjectUrlSafe(pendingCoverPreviewUrl);
+  pendingCoverFile       = file;
+  pendingCoverPreviewUrl = URL.createObjectURL(file);
+  $('coverPreviewImg').src            = pendingCoverPreviewUrl;
   $('coverPreviewWrap').style.display = 'block';
 }
 
-async function handlePhotosUpload(e) {
+function handlePhotosUpload(e) {
   const files   = Array.from(e.target.files || []);
+  e.target.value = '';
   const preview = $('uploadPreview');
   for (const file of files) {
-    const { ok, data } = await uploadFile(file);
-    if (!ok || !data.urls?.length) { showToast(data.error || 'Upload failed.'); continue; }
-    data.urls.forEach(url => {
-      pendingPhotoUrls.push(url);
-      const idx  = pendingPhotoUrls.length - 1;
-      const item = document.createElement('div');
-      item.className = 'upload-preview-item';
-      item.innerHTML = `<img src="${escapeHtml(getThumbUrl(url))}" alt=""><button type="button" class="upload-preview-remove" onclick="removePendingPhoto(${idx}, this.parentElement)">✕</button>`;
-      preview.appendChild(item);
-    });
+    const previewUrl = URL.createObjectURL(file);
+    pendingPhotoFiles.push({ file, previewUrl });
+    const idx  = pendingPhotoFiles.length - 1;
+    const item = document.createElement('div');
+    item.className = 'upload-preview-item';
+    item.innerHTML = `<img src="${escapeHtml(previewUrl)}" alt=""><button type="button" class="upload-preview-remove" onclick="removePendingPhoto(${idx}, this.parentElement)">✕</button>`;
+    preview.appendChild(item);
   }
 }
 
 function removePendingPhoto(idx, el) {
-  pendingPhotoUrls[idx] = null;
+  revokeObjectUrlSafe(pendingPhotoFiles[idx]?.previewUrl);
+  pendingPhotoFiles[idx] = null;
   el.remove();
 }
 
@@ -1256,36 +1331,35 @@ async function createAlbum() {
   const date     = $('albumDate').value;
   const tags     = $('albumTags').value.split(',').map(t => t.trim()).filter(Boolean);
 
-  const { ok, data } = await apiJson('/api/albums', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: name, category_id: category, sport, date, tags, cover_url: pendingCoverUrl || null }),
-  });
-  if (!ok) { showToast(data.error || 'Failed to create album.'); return; }
-
-  if (pendingCoverUrl) {
-    await apiJson('/api/import', {
+  await withBusyButton('createAlbumBtn', 'Creating…', async () => {
+    const { ok, data } = await apiJson('/api/albums', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        records: [{
-          album_id:    data.album_id,
-          album_title: name,
-          category_id: category,
-          file_name:   pendingCoverUrl.split('/').pop(),
-          file_path:   pendingCoverUrl,
-        }],
-      }),
+      body: JSON.stringify({ title: name, category_id: category, sport, date, tags }),
     });
-  }
+    if (!ok) { showToast(data.error || 'Failed to create album.'); return; }
 
-  await loadDb();
-  closeAdmin();
-  showToast(`Album "${name}" created!`);
-  $('albumName').value = '';
-  $('albumDate').value = '';
-  $('albumTags').value = '';
-  showCategory(category);
+    if (pendingCoverFile) {
+      const up = await uploadFile(pendingCoverFile, data.album_id);
+      if (up.ok && up.data.urls?.length) {
+        await apiJson('/api/edit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ entity: 'album', id: data.album_id, fields: { cover_url: up.data.urls[0] } }),
+        });
+      } else {
+        showToast(up.data?.error || 'Album created, but cover upload failed.');
+      }
+    }
+
+    await loadDb();
+    closeAdmin();
+    showToast(`Album "${name}" created!`);
+    $('albumName').value = '';
+    $('albumDate').value = '';
+    $('albumTags').value = '';
+    showCategory(category);
+  });
 }
 
 async function addPhotosToAlbum() {
@@ -1295,68 +1369,83 @@ async function addPhotosToAlbum() {
     return;
   }
 
-  if (currentPhotoTab === 'json' || currentPhotoTab === 'csv') {
-    const file = pendingImportFiles[currentPhotoTab];
-    if (!file) { showToast(`Select a ${currentPhotoTab.toUpperCase()} file first.`); return; }
-    const formData = new FormData();
-    formData.append('file', file);
-    if (albumId) formData.append('album_id', albumId);
-    const { ok, data } = await apiJson('/api/import', { method: 'POST', body: formData });
-    if (!ok) { showToast(data.error || 'Import failed.'); return; }
+  await withBusyButton('addPhotosBtn', 'Adding…', async () => {
+    if (currentPhotoTab === 'json' || currentPhotoTab === 'csv') {
+      const file = pendingImportFiles[currentPhotoTab];
+      if (!file) { showToast(`Select a ${currentPhotoTab.toUpperCase()} file first.`); return; }
+      const formData = new FormData();
+      formData.append('file', file);
+      if (albumId) formData.append('album_id', albumId);
+      const { ok, data } = await apiJson('/api/import', { method: 'POST', body: formData });
+      if (!ok) { showToast(data.error || 'Import failed.'); return; }
+
+      await loadDb();
+      closeAdmin();
+      showToast(`Imported ${data.imported_count ?? 0} record(s)!`);
+      refreshActiveViews();
+      return;
+    }
+
+    const album = (db.albums || []).find(a => a.id === albumId);
+    if (!album) return;
+
+    if (currentPhotoTab === 'upload') {
+      const staged = pendingPhotoFiles.filter(Boolean);
+      if (staged.length === 0) { showToast('No photos to add.'); return; }
+      const btn = $('addPhotosBtn');
+      let added = 0;
+      for (let i = 0; i < staged.length; i++) {
+        if (btn) btn.textContent = `Uploading ${i + 1}/${staged.length}…`;
+        const { ok, data } = await uploadFile(staged[i].file, albumId);
+        if (!ok) { showToast(data.error || 'Upload failed.'); continue; }
+        added += data.images?.length || data.urls?.length || 1;
+      }
+      if (added === 0) return;
+
+      await loadDb();
+      closeAdmin();
+      showToast(`Added ${added} photo${added !== 1 ? 's' : ''} to "${album.name}"!`);
+      refreshActiveViews();
+      return;
+    }
+
+    if (currentPhotoTab !== 'url') return;
+    const urls = $('photoUrls').value.trim().split('\n').map(u => u.trim()).filter(Boolean);
+    $('photoUrls').value = '';
+    if (urls.length === 0) { showToast('No photos to add.'); return; }
+
+    const records = urls.map(url => ({
+      album_id:    albumId,
+      album_title: album.name,
+      location:    album.location ?? null,
+      category_id: album.category,
+      file_name:   (url.split('/').pop() || 'photo.jpg').split('?')[0],
+      file_path:   url,
+    }));
+
+    const { ok, data } = await apiJson('/api/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ records }),
+    });
+    if (!ok) { showToast(data.error || 'Failed to add photos.'); return; }
 
     await loadDb();
     closeAdmin();
-    showToast(`Imported ${data.imported_count ?? 0} record(s)!`);
+    showToast(`Added ${urls.length} photo${urls.length !== 1 ? 's' : ''} to "${album.name}"!`);
     refreshActiveViews();
-    return;
-  }
-
-  const album = (db.albums || []).find(a => a.id === albumId);
-  if (!album) return;
-
-  let urls = [];
-  if (currentPhotoTab === 'upload') {
-    urls = pendingPhotoUrls.filter(Boolean);
-  } else if (currentPhotoTab === 'url') {
-    urls = $('photoUrls').value.trim().split('\n').map(u => u.trim()).filter(Boolean);
-    $('photoUrls').value = '';
-  }
-  if (urls.length === 0) { showToast('No photos to add.'); return; }
-
-  const records = urls.map(url => ({
-    album_id:    albumId,
-    album_title: album.name,
-    location:    album.location ?? null,
-    category_id: album.category,
-    file_name:   (url.split('/').pop() || 'photo.jpg').split('?')[0],
-    file_path:   url,
-  }));
-
-  const { ok, data } = await apiJson('/api/import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ records }),
   });
-  if (!ok) { showToast(data.error || 'Failed to add photos.'); return; }
-
-  await loadDb();
-  closeAdmin();
-  showToast(`Added ${urls.length} photo${urls.length !== 1 ? 's' : ''} to "${album.name}"!`);
-  refreshActiveViews();
 }
 
 function openAdminEditAlbum(albumId) {
-  openAdmin('edit');
-  setTimeout(() => {
-    const sel = $('editAlbumSelect');
-    if (sel) { sel.value = albumId; loadAlbumForEdit(); }
-  }, 0);
+  openAdmin('edit', albumId);
 }
 
-function populateEditAlbumSelect() {
+function populateEditAlbumSelect(preferredId = null) {
   populateAlbumSelect('editAlbumSelect', '— No albums yet —');
   const sel = $('editAlbumSelect');
-  if (sel && currentAlbumId) sel.value = currentAlbumId;
+  const targetId = preferredId || currentAlbumId;
+  if (sel && targetId) sel.value = targetId;
   loadAlbumForEdit();
 }
 
@@ -1372,11 +1461,27 @@ function loadAlbumForEdit() {
   $('editAlbumDate').value     = album.date     || '';
   $('editAlbumTags').value     = (album.tags || []).join(', ');
   toggleEditSportGroup();
-  if (album.sport && $('editAlbumSport')) $('editAlbumSport').value = album.sport;
+  if (album.sport && $('editAlbumSport')) {
+    const sportSel = $('editAlbumSport');
+    if (!Array.from(sportSel.options).some(o => o.value === album.sport)) {
+      const opt = document.createElement('option');
+      opt.value = album.sport;
+      opt.textContent = album.sport;
+      sportSel.appendChild(opt);
+    }
+    sportSel.value = album.sport;
+  }
 
-  pendingEditCoverUrl   = album.cover || null;
-  pendingEditCoverDirty = false;
-  if ($('editCoverCurrentImg')) $('editCoverCurrentImg').src = pendingEditCoverUrl || '';
+  revokeObjectUrlSafe(pendingEditCoverPreviewUrl);
+  pendingEditCoverUrl        = album.cover || null;
+  pendingEditCoverFile       = null;
+  pendingEditCoverPreviewUrl = null;
+  pendingEditCoverDirty      = false;
+  const coverImg = $('editCoverCurrentImg');
+  if (coverImg) {
+    if (pendingEditCoverUrl) coverImg.src = pendingEditCoverUrl;
+    else coverImg.removeAttribute('src');
+  }
   renderEditPhotosGrid(album);
   $('editUploadPreview').innerHTML = '';
 }
@@ -1426,8 +1531,11 @@ async function setPhotoHeroTagInEdit(albumId, photoId, role) {
 function setEditCover(albumId, url) {
   const album = (db.albums || []).find(a => a.id === albumId);
   if (!album) return;
-  pendingEditCoverUrl   = url;
-  pendingEditCoverDirty = true;
+  revokeObjectUrlSafe(pendingEditCoverPreviewUrl);
+  pendingEditCoverFile       = null;
+  pendingEditCoverPreviewUrl = null;
+  pendingEditCoverUrl        = url;
+  pendingEditCoverDirty      = true;
   $('editCoverCurrentImg').src = url;
   renderEditPhotosGrid(album);
   showToast('Cover updated — save to confirm.');
@@ -1453,25 +1561,30 @@ async function removePhotoFromAlbum(albumId, photoId) {
   if (removedPhoto && pendingEditCoverUrl === removedPhoto.url) {
     pendingEditCoverUrl   = album?.cover || null;
     pendingEditCoverDirty = false;
-    if ($('editCoverCurrentImg')) $('editCoverCurrentImg').src = pendingEditCoverUrl || '';
+    const coverImg = $('editCoverCurrentImg');
+    if (coverImg) {
+      if (pendingEditCoverUrl) coverImg.src = pendingEditCoverUrl;
+      else coverImg.removeAttribute('src');
+    }
   }
   renderEditPhotosGrid(album);
+  refreshActiveViews();
   showToast('Photo deleted.');
 }
 
-async function handleEditCoverUpload(e) {
+function handleEditCoverUpload(e) {
   const file = e.target.files?.[0];
-  if (!file) return;
-  const { ok, data } = await uploadFile(file);
   e.target.value = '';
-  if (!ok || !data.urls?.length) { showToast(data.error || 'Failed to upload cover.'); return; }
-
-  pendingEditCoverUrl   = data.urls[0];
-  pendingEditCoverDirty = true;
-  $('editCoverCurrentImg').src = pendingEditCoverUrl;
+  if (!file) return;
+  revokeObjectUrlSafe(pendingEditCoverPreviewUrl);
+  pendingEditCoverFile       = file;
+  pendingEditCoverPreviewUrl = URL.createObjectURL(file);
+  pendingEditCoverUrl        = null;
+  pendingEditCoverDirty      = true;
+  $('editCoverCurrentImg').src = pendingEditCoverPreviewUrl;
   const album = (db.albums || []).find(a => a.id === $('editAlbumSelect')?.value);
   if (album) renderEditPhotosGrid(album);
-  showToast('Cover image updated — save to confirm.');
+  showToast('Cover image staged — save to confirm.');
 }
 
 async function handleEditMorePhotos(e) {
@@ -1495,9 +1608,15 @@ async function handleEditMorePhotos(e) {
   const updated = (db.albums || []).find(a => a.id === album.id);
   if (!pendingEditCoverDirty) {
     pendingEditCoverUrl = updated?.cover || null;
-    if ($('editCoverCurrentImg')) $('editCoverCurrentImg').src = pendingEditCoverUrl || '';
+    const coverImg = $('editCoverCurrentImg');
+    if (coverImg) {
+      if (pendingEditCoverUrl) coverImg.src = pendingEditCoverUrl;
+      else coverImg.removeAttribute('src');
+    }
   }
+  e.target.value = '';
   renderEditPhotosGrid(updated);
+  refreshActiveViews();
   showToast('Photos uploaded!');
 }
 
@@ -1513,17 +1632,28 @@ async function saveAlbumEdits() {
   const fields   = { title, category_id: category, event_date: date, sport, tags };
   if (pendingEditCoverDirty) fields.cover_url = pendingEditCoverUrl;
 
-  const { ok, data } = await apiJson('/api/edit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ entity: 'album', id: album.id, fields }),
-  });
-  if (!ok) { showToast(data.error || 'Failed to save changes.'); return; }
+  await withBusyButton('saveAlbumEditsBtn', 'Saving…', async () => {
+    if (pendingEditCoverDirty && pendingEditCoverFile) {
+      const up = await uploadFile(pendingEditCoverFile);
+      if (!up.ok || !up.data.urls?.length) {
+        showToast(up.data?.error || 'Failed to upload cover.');
+        return;
+      }
+      fields.cover_url = up.data.urls[0];
+    }
 
-  await loadDb();
-  closeAdmin();
-  showToast(`Album "${title}" saved!`);
-  refreshActiveViews();
+    const { ok, data } = await apiJson('/api/edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ entity: 'album', id: album.id, fields }),
+    });
+    if (!ok) { showToast(data.error || 'Failed to save changes.'); return; }
+
+    await loadDb();
+    closeAdmin();
+    showToast(`Album "${title}" saved!`);
+    refreshActiveViews();
+  });
 }
 
 async function deleteAlbum() {
@@ -1531,21 +1661,23 @@ async function deleteAlbum() {
   if (!album) { showToast('No album selected.'); return; }
   if (!confirm(`Delete album "${album.name}"? This cannot be undone.`)) return;
 
-  const { ok, status, data } = await apiJson('/api/delete', {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ entity: 'album', id: album.id }),
-  });
-  if (!ok) {
-    console.error('[deleteAlbum]', status, data);
-    showToast(data.details ? `${data.error || 'Delete failed'}: ${data.details}` : (data.error || 'Failed to delete album.'));
-    return;
-  }
+  await withBusyButton('deleteAlbumBtn', 'Deleting…', async () => {
+    const { ok, status, data } = await apiJson('/api/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ entity: 'album', id: album.id }),
+    });
+    if (!ok) {
+      console.error('[deleteAlbum]', status, data);
+      showToast(data.details ? `${data.error || 'Delete failed'}: ${data.details}` : (data.error || 'Failed to delete album.'));
+      return;
+    }
 
-  await loadDb();
-  closeAdmin();
-  showToast(`Album "${album.name}" deleted.`);
-  showHome();
+    await loadDb();
+    closeAdmin();
+    showToast(`Album "${album.name}" deleted.`);
+    showHome();
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -1602,8 +1734,8 @@ document.addEventListener('error', e => {
 }, true);
 
 (async () => {
-  await loadDb();
-  const { data: auth } = await apiJson('/api/is-admin');
+  const [, authRes] = await Promise.all([loadDb(), apiJson('/api/is-admin')]);
+  const auth = authRes?.data;
   isAdmin = !!auth?.admin;
   if (typeof auth?.comments_enabled === 'boolean') commentsEnabled = auth.comments_enabled;
   document.body.classList.toggle('is-admin', isAdmin);

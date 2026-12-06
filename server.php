@@ -398,7 +398,7 @@ function attachAlbumTags(PDO $pdo, array $albums): array
     return attachEntityTags($pdo, $albums, 'Album_Tag', 'album_id');
 }
 
-function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIsoCol, ?string $metaId = null, bool $forceOverwrite = false): string
+function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIsoCol, ?string $metaId = null, string $mode = 'merge'): string
 {
     $chk = $pdo->prepare('SELECT meta_id FROM METADATA WHERE image_id = ? LIMIT 1');
     $chk->execute([$imageId]);
@@ -410,7 +410,11 @@ function upsertImageMetadata(PDO $pdo, string $imageId, array $meta, bool $hasIs
     $params = array_map(static fn($c) => $meta[$c], $cols);
 
     if ($existingMetaId !== false) {
-        $assign = static fn(string $col): string => $forceOverwrite ? "$col = ?" : "$col = COALESCE(?, $col)";
+        $assign = match ($mode) {
+            'overwrite' => static fn(string $col): string => "$col = ?",
+            'fill'      => static fn(string $col): string => "$col = COALESCE($col, ?)",
+            default     => static fn(string $col): string => "$col = COALESCE(?, $col)",
+        };
         $sql    = 'UPDATE METADATA SET ' . implode(', ', array_map($assign, $cols)) . ' WHERE meta_id = ?';
         $params[] = (string) $existingMetaId;
         $pdo->prepare($sql)->execute($params);
@@ -1114,6 +1118,11 @@ function handleUploadRoute(PDO $pdo): void
     }
 
     $albumId   = trim((string) ($_POST['album_id'] ?? ''));
+    if ($albumId !== '') {
+        $chkAlb = $pdo->prepare('SELECT album_id FROM ALBUM WHERE album_id = ?');
+        $chkAlb->execute([$albumId]);
+        if (!$chkAlb->fetchColumn()) jsonResponse(['error' => 'Target album not found'], 404);
+    }
     $hasIsoCol = ensureMetadataIsoColumn($pdo);
     $urls = []; $created = []; $uploaded = []; $saved = [];
 
@@ -1138,7 +1147,7 @@ function handleUploadRoute(PDO $pdo): void
             }
 
             $safe = preg_replace('/[^a-zA-Z0-9._-]/', '_', $origName);
-            $fn   = round(microtime(true) * 1000) . '-' . $safe;
+            $fn   = round(microtime(true) * 1000) . '-' . bin2hex(random_bytes(2)) . '-' . $safe;
             $dest = UPLOADS_DIR . DIRECTORY_SEPARATOR . $fn;
             $thmb = THUMBS_DIR  . DIRECTORY_SEPARATOR . $fn;
             if (!move_uploaded_file($f['tmp_name'], $dest)) {
@@ -1458,6 +1467,9 @@ try {
         $title = trim((string) ($b['title'] ?? $b['name'] ?? ''));
         $catId = trim((string) ($b['category_id'] ?? $b['category'] ?? ''));
         if ($title === '' || $catId === '') jsonResponse(['error' => 'title and category_id required'], 400);
+        $chkCat = $pdo->prepare('SELECT category_id FROM CATEGORY WHERE category_id = ?');
+        $chkCat->execute([$catId]);
+        if (!$chkCat->fetchColumn()) jsonResponse(['error' => 'Invalid category_id'], 400);
 
         $aid         = trim((string) ($b['album_id'] ?? '')) ?: genId('album');
         $hasCoverCol = ensureAlbumCoverColumn($pdo);
@@ -1835,7 +1847,7 @@ try {
                 $meta = extractExif($localFile);
                 $hasAnyExif = $meta['camera'] || $meta['lens'] || $meta['aperture'] || $meta['focal_length'] || $meta['shutter_speed'] || $meta['iso'] || $meta['date_taken'];
                 if ($force || $hasAnyExif) {
-                    upsertImageMetadata($pdo, (string) $row['image_id'], $meta, $hasIsoCol, null, $force);
+                    upsertImageMetadata($pdo, (string) $row['image_id'], $meta, $hasIsoCol, null, $force ? 'overwrite' : 'fill');
                     $updated++;
                 }
                 foreach (extractIptcKeywords($localFile) as $kw) {

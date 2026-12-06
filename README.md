@@ -44,8 +44,8 @@ Admin capabilities are protected server-side by `requireAdmin()` in [server.php]
   > **Security note:** For public production domains, consider setting `ALLOW_LOCAL_AUTO_ADMIN` to `false` once you add a login trigger or authenticate via `/api/login`, so shared campus/NAT IPs cannot inherit admin access.
 - **Admin Actions**:
   - **New Album / Edit Album / Delete Album**: Create albums with sport/custom tags and cover photos; edit metadata, swap covers, remove individual photos, or cascade-delete an entire album and its orphaned disk files.
-  - **Add Photos / Bulk Import**: Upload multiple files (`POST /api/upload`, which validates image extensions/MIME, generates 300px EXIF-oriented thumbnails, extracts EXIF + IPTC keywords), paste external URLs, or import JSON/CSV manifests (`POST /api/import`).
-  - **Sync / Force EXIF (`POST /api/backfill-exif`)**: Re-scans `/uploads/` files on disk to populate or overwrite `METADATA` and IPTC `keyword` tags.
+  - **Add Photos / Bulk Import**: Stage image previews locally (`URL.createObjectURL`) and upload on submit via `POST /api/upload` (validates extensions/MIME, generates 300px EXIF-oriented thumbnails, extracts EXIF + IPTC keywords — leaving zero orphaned files if cancelled), paste external URLs, or import JSON/CSV manifests (`POST /api/import`).
+  - **Sync / Force EXIF (`POST /api/backfill-exif`)**: Re-scans `/uploads/` files on disk to fill missing `METADATA` fields (`Sync EXIF`, preserving existing non-null edits) or overwrite all fields (`Force EXIF`), plus link IPTC `keyword` tags.
   - **Home Background Carousel (`#heroCarouselModal`)**: Toggle the hero photo carousel on/off, assign `landscape` / `portrait` / `both` / `excluded` roles and `top` / `center` / `bottom` crop anchors to album covers, album photos, or custom slides.
 
 ---

@@ -370,11 +370,14 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
 ========================================================================= -->
 <div class="lightbox" id="lightbox" aria-hidden="true">
   <button type="button" class="lightbox-close" onclick="closeLightbox()" aria-label="Close lightbox">✕</button>
-  <button type="button" class="lightbox-nav lightbox-prev" onclick="lightboxNav(-1)" aria-label="Previous photo">‹</button>
   <div class="lightbox-main">
     <div class="lightbox-stage">
-      <div class="lightbox-img-wrap">
-        <img class="lightbox-img" id="lightboxImg" src="" alt="">
+      <div class="lightbox-stage-media">
+        <button type="button" class="lightbox-nav lightbox-prev" onclick="lightboxNav(-1)" aria-label="Previous photo">‹</button>
+        <div class="lightbox-img-wrap" id="lightboxImgWrap">
+          <img class="lightbox-img" id="lightboxImg" alt="">
+        </div>
+        <button type="button" class="lightbox-nav lightbox-next" onclick="lightboxNav(1)" aria-label="Next photo">›</button>
       </div>
       <div class="lightbox-exif" id="lightboxExif"></div>
       <div class="lightbox-footer">
@@ -405,12 +408,11 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
         <input type="text" class="lightbox-comment-input" id="commentAuthorInput" placeholder="Your name (optional)" maxlength="60">
         <div class="lightbox-comment-row">
           <textarea class="lightbox-comment-textarea" id="commentBodyInput" placeholder="Add a comment…" maxlength="1000" required></textarea>
-          <button type="submit" class="lightbox-comment-submit">Post</button>
+          <button type="submit" id="lightboxCommentSubmitBtn" class="lightbox-comment-submit">Post</button>
         </div>
       </form>
     </aside>
   </div>
-  <button type="button" class="lightbox-nav lightbox-next" onclick="lightboxNav(1)" aria-label="Next photo">›</button>
 </div>
 
 <!-- =========================================================================
@@ -472,10 +474,10 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
             <p class="upload-zone-hint">JPG, PNG, WEBP</p>
           </div>
           <div id="coverPreviewWrap" class="cover-preview-wrap" style="display:none;">
-            <img id="coverPreviewImg" class="cover-preview-img" src="" alt="Cover">
+            <img id="coverPreviewImg" class="cover-preview-img" alt="Cover">
           </div>
         </div>
-        <button type="button" class="btn-primary btn-block" onclick="createAlbum()">Create Album</button>
+        <button type="button" id="createAlbumBtn" class="btn-primary btn-block" onclick="createAlbum()">Create Album</button>
       </div>
 
       <!-- Tab: Add Photos -->
@@ -559,7 +561,7 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
           </div>
         </div>
 
-        <button type="button" class="btn-primary btn-block" style="margin-top:1.25rem;" onclick="addPhotosToAlbum()">Add Photos to Album</button>
+        <button type="button" id="addPhotosBtn" class="btn-primary btn-block" style="margin-top:1.25rem;" onclick="addPhotosToAlbum()">Add Photos to Album</button>
       </div>
 
       <!-- Tab: Edit Album -->
@@ -599,7 +601,7 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
             <label class="form-label">Cover Photo</label>
             <div class="edit-cover-row">
               <div id="editCoverCurrentWrap" class="edit-cover-thumb-wrap">
-                <img id="editCoverCurrentImg" class="edit-cover-thumb" src="" alt="Current cover">
+                <img id="editCoverCurrentImg" class="edit-cover-thumb" alt="Current cover">
               </div>
               <div class="edit-cover-upload-col">
                 <div class="upload-zone upload-zone--compact" onclick="document.getElementById('editCoverInput').click()">
@@ -629,8 +631,8 @@ $renderOptions = static function (array $items, bool $assoc = false): void {
           </div>
 
           <div class="edit-action-row">
-            <button type="button" class="btn-primary" style="flex:1;padding:14px;" onclick="saveAlbumEdits()">Save Changes</button>
-            <button type="button" class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">Delete</button>
+            <button type="button" id="saveAlbumEditsBtn" class="btn-primary" style="flex:1;padding:14px;" onclick="saveAlbumEdits()">Save Changes</button>
+            <button type="button" id="deleteAlbumBtn" class="btn-delete" style="padding:14px 18px;" onclick="deleteAlbum()" title="Delete entire album">Delete</button>
           </div>
         </div>
       </div>

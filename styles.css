@@ -418,7 +418,7 @@ section { padding: 6rem 0; }
   font-size: 0.65rem; font-weight: 500; letter-spacing: 0.5px;
   border: 1px solid var(--border);
 }
-.album-actions { display: flex; gap: 0.5rem; }
+.album-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 
 /* ===========================================================================
    BUTTONS
@@ -472,11 +472,24 @@ section { padding: 6rem 0; }
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   flex: 1; min-width: 0;
 }
+.lightbox-stage-media {
+  position: relative; width: 100%;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0 3.5rem;
+}
 .lightbox-img-wrap {
   position: relative; max-width: 90vw; max-height: 75vh;
+  min-width: 64px; min-height: 64px;
   display: flex; align-items: center; justify-content: center;
 }
-.lightbox-img { max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; }
+.lightbox-img-wrap.is-loading::after {
+  content: ''; position: absolute; width: 28px; height: 28px; border-radius: 50%;
+  border: 2px solid rgba(56, 242, 245, 0.25); border-top-color: var(--cyan);
+  animation: lbSpin 0.7s linear infinite;
+}
+@keyframes lbSpin { to { transform: rotate(360deg); } }
+.lightbox-img { max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; transition: opacity 0.15s ease; }
+.lightbox-img-wrap.is-loading .lightbox-img { opacity: 0; }
 
 .lightbox-close, .lightbox-nav {
   position: absolute;
@@ -488,9 +501,9 @@ section { padding: 6rem 0; }
   transition: background 0.2s;
 }
 .lightbox-close { top: 1.5rem; right: 1.5rem; width: 44px; height: 44px; z-index: 20; }
-.lightbox-nav   { top: 50%; transform: translateY(-50%); width: 48px; height: 48px; z-index: 10; }
-.lightbox-prev  { left: 1.5rem; }
-.lightbox-next  { right: 1.5rem; }
+.lightbox-nav   { top: 50%; transform: translateY(-50%); width: 44px; height: 44px; z-index: 10; }
+.lightbox-prev  { left: 0.25rem; }
+.lightbox-next  { right: 0.25rem; }
 .lightbox-close:hover, .lightbox-nav:hover { background: rgba(56, 242, 245, 0.3); }
 
 .lightbox-exif {
@@ -538,6 +551,7 @@ section { padding: 6rem 0; }
 }
 
 .lightbox-comments {
+  position: relative; z-index: 15;
   display: none; flex-direction: column;
   width: 340px; max-width: 92vw; max-height: 78vh;
   background: rgba(20, 34, 36, 0.96);
@@ -616,15 +630,15 @@ section { padding: 6rem 0; }
 .photo-item:hover img { transform: scale(1.05); }
 
 .photo-item-stats {
-  position: absolute; left: 8px; right: 8px; bottom: 8px;
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  position: absolute; left: 6px; right: 6px; bottom: 6px;
+  display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap;
   pointer-events: none; z-index: 2;
 }
 .photo-stat-group {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 3px 9px; border-radius: 100px;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 100px;
   background: rgba(10, 20, 22, 0.68); color: rgba(255, 255, 255, 0.9);
-  font-size: 0.68rem; pointer-events: auto;
+  font-size: 0.65rem; pointer-events: auto;
 }
 .photo-stat-comments { display: inline-flex; align-items: center; gap: 3px; }
 .photo-like-btn {
@@ -755,6 +769,7 @@ section { padding: 6rem 0; }
 
 .hero-carousel-grid, .hero-carousel-picker-grid { grid-template-columns: repeat(auto-fill, minmax(126px, 1fr)) !important; }
 .hero-card { position: relative; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: var(--charcoal); }
+.hero-card--off img { opacity: 0.72; }
 .hero-card img { width: 100%; height: 90px; object-fit: cover; display: block; }
 .hero-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; padding: 5px; background: var(--off-white); }
 .hero-card-restore {
@@ -816,7 +831,8 @@ section { padding: 6rem 0; }
   background: var(--cyan-pale); border: 1px solid var(--border); border-radius: 8px;
   padding: 1rem; font-size: 0.8rem; color: var(--slate); line-height: 1.6; margin-bottom: 1rem;
 }
-.lightroom-hint strong { color: var(--charcoal); display: block; margin-bottom: 4px; }
+.lightroom-hint > strong:first-child { color: var(--charcoal); display: block; margin-bottom: 4px; }
+.lightroom-hint strong { color: var(--charcoal); }
 
 .btn-delete {
   background: transparent; border: 1.5px solid #e05c5c; color: #e05c5c;
@@ -900,7 +916,7 @@ footer strong { color: var(--cyan); }
    MOBILE NAV & RESPONSIVE BREAKPOINTS
    =========================================================================== */
 .mobile-nav {
-  position: fixed; inset: 0; z-index: 999; background: var(--white);
+  position: fixed; inset: 0; z-index: 1100; background: var(--white);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2rem;
   transform: translateX(100%); transition: transform 0.35s ease;
 }
@@ -916,7 +932,7 @@ footer strong { color: var(--cyan); }
   .hero-admin-btn { top: calc(72px + 1rem); right: 1rem; padding: 7px 13px; font-size: 0.68rem; }
   .hero-admin-split { grid-template-columns: 1fr; }
   .container { padding: 0 1.5rem; }
-  nav ul, .nav-instagram { display: none; }
+  nav .nav-links, nav .nav-instagram { display: none; }
   .hamburger { display: flex; }
   .lightbox-main { flex-direction: column; max-height: 92vh; overflow-y: auto; }
   .lightbox-img { max-height: 55vh; }
@@ -928,4 +944,8 @@ footer strong { color: var(--cyan); }
   .categories-grid--single .cat-card { min-height: 300px; }
   .contact-form .form-row { grid-template-columns: 1fr; }
   .upload-preview { grid-template-columns: repeat(3, 1fr); }
+  .lightbox-stage-media { padding: 0 2.6rem; }
+  .lightbox-nav { width: 36px; height: 36px; }
+  .lightbox-prev { left: 0; }
+  .lightbox-next { right: 0; }
 }
