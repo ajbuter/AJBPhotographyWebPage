@@ -1,16 +1,10 @@
 <?php
 /**
- * CS 2300 Database Project (Phase 3) — Group N715
- * Web Accessible Image Database System (MariaDB / MySQL Compatible)
- * Authors: Aiden Buter, Claude Brown, Wesley Oxman
- * File: config/db.php
+ * MariaDB / MySQL PDO Connection Helper
  *
- * MariaDB / MySQL PDO Database Connection Helper
- * 
- * Reads connection credentials from environment variables if set, falling back
- * to the local defaults created by sql/init_database.sql.
- *
- * When deploying, set DB_HOST, DB_NAME, DB_USER, and DB_PASS (or edit the fallback defaults below).
+ * Reads connection credentials from environment variables (`DB_HOST`, `DB_PORT`,
+ * `DB_NAME`, `DB_USER`, `DB_PASS`) when configured, falling back to the IONOS
+ * database defaults below.
  */
 
 declare(strict_types=1);
