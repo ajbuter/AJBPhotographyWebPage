@@ -1292,10 +1292,32 @@ try {
         $hasCoverCol = ($ent === 'album' || $ent === 'image') ? ensureAlbumCoverColumn($pdo) : false;
         $hasComments = ($ent === 'album' || $ent === 'image' || $ent === 'comment') ? ensureCommentsTable($pdo) : false;
         $files = []; // collect file paths to remove from disk after commit
+
+        // Pre-fetch related IDs / file paths before starting write transaction (avoids unclosed SELECT cursors with native prepares)
+        $imgIds = [];
+        if ($ent === 'image') {
+            $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE image_id = ?');
+            $s->execute([$id]);
+            $files = $s->fetchAll(PDO::FETCH_COLUMN);
+        } elseif ($ent === 'album') {
+            $s = $pdo->prepare('SELECT image_id, file_path FROM IMAGE WHERE album_id = ?');
+            $s->execute([$id]);
+            foreach ($s->fetchAll() as $row) {
+                $imgIds[] = (string) $row['image_id'];
+                if (!empty($row['file_path'])) $files[] = (string) $row['file_path'];
+            }
+            if ($hasCoverCol) {
+                $cs = $pdo->prepare('SELECT cover_url FROM ALBUM WHERE album_id = ?');
+                $cs->execute([$id]);
+                $cov = $cs->fetchColumn();
+                $cs->closeCursor();
+                if (is_string($cov) && $cov !== '') $files[] = $cov;
+            }
+        }
+
         $pdo->beginTransaction();
         try {
             if ($ent === 'image') {
-                $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE image_id = ?'); $s->execute([$id]); $files = $s->fetchAll(PDO::FETCH_COLUMN);
                 if ($hasComments) $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE image_id = ?')->execute([$id]);
                 $pdo->prepare('DELETE FROM Image_Tag WHERE image_id = ?')->execute([$id]);
                 $pdo->prepare('DELETE FROM METADATA WHERE image_id = ?')->execute([$id]);
@@ -1305,18 +1327,14 @@ try {
                 }
                 $del = $pdo->prepare('DELETE FROM IMAGE WHERE image_id = ?');
             } elseif ($ent === 'album') {
-                $s = $pdo->prepare('SELECT file_path FROM IMAGE WHERE album_id = ?'); $s->execute([$id]); $files = $s->fetchAll(PDO::FETCH_COLUMN);
-                if ($hasComments) $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE image_id IN (SELECT image_id FROM IMAGE WHERE album_id = ?)')->execute([$id]);
-                $pdo->prepare('DELETE FROM Image_Tag WHERE image_id IN (SELECT image_id FROM IMAGE WHERE album_id = ?)')->execute([$id]);
-                $pdo->prepare('DELETE FROM METADATA WHERE image_id IN (SELECT image_id FROM IMAGE WHERE album_id = ?)')->execute([$id]);
-                $pdo->prepare('DELETE FROM IMAGE WHERE album_id = ?')->execute([$id]);
-                $pdo->prepare('DELETE FROM Album_Tag WHERE album_id = ?')->execute([$id]);
-                if ($hasCoverCol) {
-                    $cs = $pdo->prepare('SELECT cover_url FROM ALBUM WHERE album_id = ?');
-                    $cs->execute([$id]);
-                    $cov = $cs->fetchColumn();
-                    if (is_string($cov) && $cov !== '') $files[] = $cov;
+                if ($imgIds) {
+                    $ph = implode(',', array_fill(0, count($imgIds), '?'));
+                    if ($hasComments) $pdo->prepare("DELETE FROM IMAGE_COMMENT WHERE image_id IN ($ph)")->execute($imgIds);
+                    $pdo->prepare("DELETE FROM Image_Tag WHERE image_id IN ($ph)")->execute($imgIds);
+                    $pdo->prepare("DELETE FROM METADATA WHERE image_id IN ($ph)")->execute($imgIds);
+                    $pdo->prepare('DELETE FROM IMAGE WHERE album_id = ?')->execute([$id]);
                 }
+                $pdo->prepare('DELETE FROM Album_Tag WHERE album_id = ?')->execute([$id]);
                 $del = $pdo->prepare('DELETE FROM ALBUM WHERE album_id = ?');
             } elseif ($ent === 'tag') {
                 $pdo->prepare('DELETE FROM Album_Tag WHERE tag_id = ?')->execute([$id]);
@@ -1324,22 +1342,33 @@ try {
                 $del = $pdo->prepare('DELETE FROM TAG WHERE tag_id = ?');
             } elseif ($ent === 'comment' && $hasComments) {
                 $del = $pdo->prepare('DELETE FROM IMAGE_COMMENT WHERE comment_id = ?');
-            } else { $pdo->rollBack(); jsonResponse(['error' => 'Unsupported entity'], 400); }
+            } else {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                jsonResponse(['error' => 'Unsupported entity'], 400);
+            }
             $del->execute([$id]);
             $cnt = $del->rowCount();
             $pdo->commit();
-        } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+
         // Remove orphaned files and thumbnails from disk (skip any path still referenced)
         $unlinked = [];
-        $chkImgRef = $pdo->prepare('SELECT 1 FROM IMAGE WHERE file_path = ? LIMIT 1');
-        $chkCovRef = $hasCoverCol ? $pdo->prepare('SELECT 1 FROM ALBUM WHERE cover_url = ? LIMIT 1') : null;
+        $chkImgRef = $pdo->prepare('SELECT COUNT(*) FROM IMAGE WHERE file_path = ?');
+        $chkCovRef = $hasCoverCol ? $pdo->prepare('SELECT COUNT(*) FROM ALBUM WHERE cover_url = ?') : null;
         foreach (array_unique($files) as $fp) {
             $fpStr = (string) $fp;
             $chkImgRef->execute([$fpStr]);
-            if ($chkImgRef->fetchColumn() !== false) continue;
+            $imgRefCnt = (int) $chkImgRef->fetchColumn();
+            $chkImgRef->closeCursor();
+            if ($imgRefCnt > 0) continue;
             if ($chkCovRef) {
                 $chkCovRef->execute([$fpStr]);
-                if ($chkCovRef->fetchColumn() !== false) continue;
+                $covRefCnt = (int) $chkCovRef->fetchColumn();
+                $chkCovRef->closeCursor();
+                if ($covRefCnt > 0) continue;
             }
             $unlinked[] = $fpStr;
             if (str_starts_with($fpStr, '/uploads/')) {
@@ -1350,13 +1379,15 @@ try {
         }
         // Keep hero_carousel references clean for actually removed files
         if ($unlinked && ($ent === 'image' || $ent === 'album')) {
-            $heroCfg = loadHeroCarouselCfg($pdo);
-            $removedSet = array_flip($unlinked);
-            $newExcluded = array_values(array_filter($heroCfg['excluded_covers'], static fn($u) => !isset($removedSet[$u])));
-            $newManual   = array_values(array_filter($heroCfg['manual_items'],    static fn($m) => !isset($removedSet[$m['url']])));
-            if ($newExcluded !== $heroCfg['excluded_covers'] || $newManual !== $heroCfg['manual_items']) {
-                saveHeroCarouselCfg($pdo, ['enabled' => $heroCfg['enabled'], 'excluded_covers' => $newExcluded, 'manual_items' => $newManual]);
-            }
+            try {
+                $heroCfg = loadHeroCarouselCfg($pdo);
+                $removedSet = array_flip($unlinked);
+                $newExcluded = array_values(array_filter($heroCfg['excluded_covers'], static fn($u) => !isset($removedSet[$u])));
+                $newManual   = array_values(array_filter($heroCfg['manual_items'],    static fn($m) => !isset($removedSet[$m['url']])));
+                if ($newExcluded !== $heroCfg['excluded_covers'] || $newManual !== $heroCfg['manual_items']) {
+                    saveHeroCarouselCfg($pdo, ['enabled' => $heroCfg['enabled'], 'excluded_covers' => $newExcluded, 'manual_items' => $newManual]);
+                }
+            } catch (Throwable $e) {}
         }
         jsonResponse(['ok' => true, 'rows_deleted' => $cnt]);
     }

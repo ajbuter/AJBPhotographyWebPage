@@ -1918,7 +1918,11 @@ async function removePhotoFromAlbum(albumId, photoId) {
     body: JSON.stringify({ entity: 'image', id: photoId })
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { showToast(data.error || data.details || 'Failed to delete photo.'); return; }
+  if (!res.ok) {
+    console.error('[deletePhoto]', res.status, data);
+    showToast(data.details ? `${data.error || 'Delete failed'}: ${data.details}` : (data.error || 'Failed to delete photo.'));
+    return;
+  }
 
   await loadDb();
   const album = db.albums.find(a => a.id === albumId);
@@ -2040,7 +2044,11 @@ async function deleteAlbum() {
     body: JSON.stringify({ entity: 'album', id: album.id })
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { showToast(data.error || data.details || 'Failed to delete album.'); return; }
+  if (!res.ok) {
+    console.error('[deleteAlbum]', res.status, data);
+    showToast(data.details ? `${data.error || 'Delete failed'}: ${data.details}` : (data.error || 'Failed to delete album.'));
+    return;
+  }
 
   await loadDb();
   closeAdmin();
