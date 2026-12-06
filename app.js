@@ -1147,6 +1147,14 @@ function isHeroPortraitViewport() {
   return (window.innerHeight || 0) > (window.innerWidth || 0);
 }
 
+/** Maps a saved focus anchor ('top' | 'center' | 'bottom') to CSS background/object-position. */
+function heroFocusToCssPos(focus, isPortraitViewport = false) {
+  if (focus === 'top')    return 'center top';
+  if (focus === 'bottom') return 'center bottom';
+  if (focus === 'center') return 'center center';
+  return isPortraitViewport ? 'center 30%' : 'center center';
+}
+
 /** Renders the home page background carousel (landscape on desktop, portrait-tagged on vertical screens). */
 function renderHeroCarousel() {
   const hero  = document.getElementById('hero');
@@ -1163,12 +1171,13 @@ function renderHeroCarousel() {
   hero.classList.toggle('hero--portrait', portrait);
   hero.classList.toggle('hero--landscape', !portrait);
 
-  const cfg    = db.hero_carousel || {};
-  const list   = portrait
-    ? (Array.isArray(cfg.portrait_images) ? cfg.portrait_images : [])
-    : (Array.isArray(cfg.landscape_images) ? cfg.landscape_images : (Array.isArray(cfg.images) ? cfg.images : []));
+  const cfg   = db.hero_carousel || {};
+  const raw   = portrait
+    ? (Array.isArray(cfg.portrait_items) && cfg.portrait_items.length ? cfg.portrait_items : (Array.isArray(cfg.portrait_images) ? cfg.portrait_images : []))
+    : (Array.isArray(cfg.landscape_items) && cfg.landscape_items.length ? cfg.landscape_items : (Array.isArray(cfg.landscape_images) ? cfg.landscape_images : (Array.isArray(cfg.images) ? cfg.images : [])));
+  const items = raw.map(s => (typeof s === 'string' ? { url: s, focus: null } : s)).filter(s => s && s.url);
 
-  if (!cfg.enabled || list.length === 0) {
+  if (!cfg.enabled || items.length === 0) {
     hero.classList.remove('hero--carousel');
     track.innerHTML = '';
     return;
@@ -1176,11 +1185,12 @@ function renderHeroCarousel() {
 
   hero.classList.add('hero--carousel');
   heroCarouselIndex = 0;
-  track.innerHTML = list.map((url, idx) =>
-    `<div class="hero-carousel-slide ${idx === 0 ? 'active' : ''}" style="background-image:url('${escapeHtml(url)}')"></div>`
-  ).join('');
+  track.innerHTML = items.map((slide, idx) => {
+    const pos = heroFocusToCssPos(slide.focus, portrait);
+    return `<div class="hero-carousel-slide ${idx === 0 ? 'active' : ''}" style="background-image:url('${escapeHtml(slide.url)}');background-position:${pos}"></div>`;
+  }).join('');
 
-  if (list.length > 1) {
+  if (items.length > 1) {
     heroCarouselTimer = setInterval(() => {
       const slides = track.querySelectorAll('.hero-carousel-slide');
       if (slides.length < 2) return;
@@ -1266,6 +1276,16 @@ function buildHeroCardRoleButtons(opts) {
   return [btn('landscape', 'L'), btn('portrait', 'P'), btn('both', 'Both')].join('');
 }
 
+/** Builds Top / Center / Bottom crop anchor pills for an active carousel slide card. */
+function buildHeroCardFocusButtons(source, id, url, currentFocus) {
+  const safeId  = escapeHtml(id || '');
+  const safeUrl = (url || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const active  = currentFocus || 'center';
+  const fBtn = (val, label) =>
+    `<button type="button" class="hero-role-btn ${active === val ? 'active' : ''}" data-source="${source}" data-id="${safeId}" data-url="${safeUrl}" onclick="setHeroCarouselItemFocus(this.dataset.source, this.dataset.id, this.dataset.url, '${val}')">${label}</button>`;
+  return `<div class="hero-card-focus-row"><span class="hero-focus-label">Crop:</span>${fBtn('top', 'Top')}${fBtn('center', 'Center')}${fBtn('bottom', 'Bottom')}</div>`;
+}
+
 /** Renders an active carousel grid (Desktop Landscape OR Mobile Portrait). */
 function renderHeroSlideListGrid(gridEl, countEl, items, viewKey, emptyMsg) {
   if (countEl) countEl.textContent = `(${items.length})`;
@@ -1278,6 +1298,8 @@ function renderHeroSlideListGrid(gridEl, countEl, items, viewKey, emptyMsg) {
     const url     = typeof item === 'string' ? item : item.url;
     const source  = typeof item === 'string' ? 'cover' : (item.source || 'cover');
     const role    = typeof item === 'string' ? viewKey : (item.role || viewKey);
+    const focus   = typeof item === 'string' ? 'center' : (item.focus || 'center');
+    const pos     = heroFocusToCssPos(focus, viewKey === 'portrait');
     const id      = source === 'photo' ? (item.image_id || '') : (item.album_id || '');
     const orient  = typeof item === 'object' && item.orientation ? (item.orientation === 'portrait' ? 'Portrait' : 'Landscape') : '';
     const srcTag  = source === 'manual' ? 'Custom' : (source === 'photo' ? 'Photo' : 'Cover');
@@ -1286,7 +1308,7 @@ function renderHeroSlideListGrid(gridEl, countEl, items, viewKey, emptyMsg) {
     const title   = item.album_name ? `${item.album_name} (${srcTag})` : srcTag;
     return `
       <div class="hero-card" title="${escapeHtml(title)}">
-        <img src="${getThumbUrl(url)}" alt="">
+        <img src="${getThumbUrl(url)}" alt="" style="object-position:${pos}">
         <span class="hero-orient-badge">${orient ? `${srcTag} · ${orient}` : srcTag}</span>
         <button type="button" class="hero-card-remove"
                 data-source="${source}" data-id="${safeId}" data-url="${safeUrl}" data-role="${escapeHtml(role)}"
@@ -1294,6 +1316,7 @@ function renderHeroSlideListGrid(gridEl, countEl, items, viewKey, emptyMsg) {
                 title="Remove from ${viewKey}">✕</button>
         <div class="hero-card-meta">
           ${buildHeroCardRoleButtons({ source, id, url, currentRole: role, isCover: source === 'cover', viewMode: 'slide' })}
+          ${buildHeroCardFocusButtons(source, id, url, focus)}
         </div>
       </div>`;
   }).join('');
@@ -1417,19 +1440,34 @@ async function toggleHeroCarouselFeature(enabled) {
   showToast(`Home background carousel ${enabled ? 'enabled' : 'disabled'}.`);
 }
 
+/** Shared dispatcher to update an orientation role or crop anchor for a cover, photo, or manual slide. */
+async function sendHeroEntityUpdate(kind, source, id, url, value) {
+  const isFocus = kind === 'focus';
+  const field   = isFocus ? 'focus' : 'role';
+  if (source === 'manual') {
+    return sendHeroCarouselAction({ action: isFocus ? 'set_manual_focus' : 'set_manual_role', url, [field]: value });
+  }
+  if (source === 'photo' && id) {
+    return sendHeroCarouselAction({ action: isFocus ? 'set_image_focus' : 'set_image_role', image_id: id, [field]: value });
+  }
+  if (id) {
+    return sendHeroCarouselAction({ action: isFocus ? 'set_album_focus' : 'set_album_role', album_id: id, url, [field]: value });
+  }
+  return false;
+}
+
 /** Assigns a DB carousel orientation tag ('landscape' | 'portrait' | 'both' | 'excluded' | 'none') to a cover, photo, or custom slide. */
 async function setHeroCarouselItemTag(source, id, url, role) {
-  let ok = false;
-  if (source === 'manual') {
-    ok = await sendHeroCarouselAction({ action: 'set_manual_role', url, role });
-  } else if (source === 'photo' && id) {
-    ok = await sendHeroCarouselAction({ action: 'set_image_role', image_id: id, role });
-  } else if (id) {
-    ok = await sendHeroCarouselAction({ action: 'set_album_role', album_id: id, url, role });
-  }
-  if (ok) {
+  if (await sendHeroEntityUpdate('role', source, id, url, role)) {
     const label = role === 'excluded' ? 'excluded' : (role === 'none' ? 'removed from carousel' : `tagged for ${role}`);
     showToast(`Carousel image ${label}.`);
+  }
+}
+
+/** Assigns a DB crop anchor ('top' | 'center' | 'bottom') to a carousel cover, photo, or custom slide. */
+async function setHeroCarouselItemFocus(source, id, url, focus) {
+  if (await sendHeroEntityUpdate('focus', source, id, url, focus)) {
+    showToast(`Crop anchor set to ${focus}.`);
   }
 }
 

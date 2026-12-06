@@ -151,8 +151,8 @@ nav.scrolled { box-shadow: var(--shadow); }
 }
 .hero--carousel .hero-bg { top: 72px; }
 .hero--carousel.hero--landscape {
-  min-height: 520px;
-  height: calc(72px + clamp(440px, min(calc(100vh - 72px), 66.67vw), 980px));
+  min-height: 540px;
+  height: 100vh;
 }
 .hero--carousel.hero--portrait {
   min-height: 100vh;
@@ -1003,6 +1003,15 @@ section { padding: 6rem 0; }
 }
 .hero-role-btn:hover { border-color: var(--cyan-dark); color: var(--charcoal); }
 .hero-role-btn.active { background: var(--cyan); border-color: var(--cyan-dark); color: var(--charcoal); }
+.hero-card-focus-row {
+  display: flex; align-items: center; gap: 3px; width: 100%;
+  margin-top: 3px; padding-top: 4px;
+  border-top: 1px solid rgba(56,242,245,0.16);
+}
+.hero-focus-label {
+  font-size: 0.56rem; text-transform: uppercase; letter-spacing: 0.4px;
+  color: var(--muted); margin-right: 1px;
+}
 .hero-orient-badge {
   position: absolute; top: 4px; left: 4px;
   font-size: 0.56rem; font-weight: 600;
